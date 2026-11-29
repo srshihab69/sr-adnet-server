@@ -8,9 +8,7 @@ const DAY_MS = 86400000;
 const CFG = {
   PORT: Number(process.env.PORT) || 3000,
   TG_DELAY_MS: Math.min(500, Math.max(300, Number(process.env.TG_DELAY_MS) || 400)),
-  AI_INTERVAL_MS: 60 * 1000,
   TRACK_INTERVAL_MS: 90 * 1000,
-  ADMIN_CHECK_MS: Number(process.env.BOT_ADMIN_CHECK_MS) || 30 * 60 * 1000,
   TZ: 'Asia/Dhaka',
   DEFAULT_RATE_PER_1K: 20,
   LOG_CHAT_ID: (process.env.LOG_CHAT_ID || '').trim(),
@@ -22,15 +20,29 @@ const CFG = {
 const state = {
   botToken: '',
   botId: null,
+  botUsername: '',
   rate: CFG.DEFAULT_RATE_PER_1K,
   mtActive: false,
+  mtConfigured: false,
+  mtError: null,
   activeBroadcasts: 0,
   lastSyncAt: 0,
-  adminCheckAt: new Map(),
+  lastRunAt: 0,
+  lastDurationMs: 0,
+  lastError: null,
+  lastCycleStats: {
+    checked: 0,
+    updated: 0,
+    completed: 0,
+    failed: 0,
+    botLostDetected: 0,
+    reposted: 0,
+    errors: 0,
+  },
 };
+
 const mt = { client: null, lib: null };
 const W = {
-  ai: { isRunning: false, timer: null },
   tracker: { isRunning: false, timer: null },
 };
 
@@ -51,12 +63,16 @@ function log(level, msg, extra) {
   (level === 'ERROR' ? console.error : console.log)(line);
 }
 const dateStr = (ts) => new Intl.DateTimeFormat('en-CA', { timeZone: CFG.TZ }).format(new Date(ts || Date.now()));
-function dhakaHour(ts) {
-  const h = parseInt(new Intl.DateTimeFormat('en-GB', { timeZone: CFG.TZ, hour: '2-digit', hourCycle: 'h23' }).format(new Date(ts || Date.now())), 10);
-  return Number.isFinite(h) ? h % 24 : 0;
-}
-const shuffle = (a) => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
-const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const dhakaTimeStr = (ts) => new Intl.DateTimeFormat('en-GB', {
+  timeZone: CFG.TZ,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+}).format(new Date(ts || Date.now()));
 
 function initFirebase() {
   if (!process.env.FIREBASE_SERVICE_ACCOUNT) throw new Error('FIREBASE_SERVICE_ACCOUNT env var is missing');
@@ -78,7 +94,8 @@ rtdb.ref('platform_settings/botToken').on('value', (snap) => {
   if (t !== state.botToken) {
     state.botToken = t;
     state.botId = null;
-    log('INFO', t ? 'Bot token loaded/updated' : 'Bot token is empty (set RTDB platform_settings/botToken or BOT_TOKEN)');
+    state.botUsername = '';
+    log('INFO', t ? 'Bot token loaded/updated' : 'Bot token is empty');
   }
 }, (e) => log('ERROR', 'botToken listener failed:', e));
 
@@ -108,6 +125,7 @@ async function logActivity(title, desc, icon, color) {
     await rtdb.ref(`network_activities/${ts}`).set({ title, desc, time: 'Just now', icon: icon || 'campaign', color: color || '#2563eb', timestamp: ts });
   } catch (e) { log('WARN', 'activity log failed:', e); }
 }
+
 async function notify(uid, title, message, adId) {
   if (!uid) return;
   try {
@@ -127,16 +145,18 @@ async function creditPublisherWallet(uid, amount) {
       referralEarnings: Number(w.referralEarnings) || 0,
     };
   });
-  if (!res.committed) throw new Error(`wallet transaction not committed for ${uid}`);
+  if (!res.committed) throw new Error(`Wallet transaction not committed for ${uid}`);
   return res.snapshot.val();
 }
+
 async function creditAdvertiserWallet(uid, amount) {
   const res = await rtdb.ref(`users/${uid}/wallet`).transaction((w) => {
     w = (w && typeof w === 'object') ? w : {};
     return { ...w, balance: r2((Number(w.balance) || 0) + amount) };
   });
-  if (!res.committed) throw new Error(`advertiser wallet transaction not committed for ${uid}`);
+  if (!res.committed) throw new Error(`Advertiser wallet transaction not committed for ${uid}`);
 }
+
 async function claimTransition(ref, expected, updates) {
   const exp = Array.isArray(expected) ? expected : [expected];
   return fs.runTransaction(async (tx) => {
@@ -226,6 +246,7 @@ async function tgDelete(chatId, messageId) {
     return { ok: false, error: e };
   }
 }
+
 async function tgPin(chatId, messageId) {
   try { await tgCall('pinChatMessage', { chat_id: chatId, message_id: messageId, disable_notification: true }); }
   catch (e) {}
@@ -272,6 +293,7 @@ function buildHtmlBody(ad) {
   if (desc) parts.push(ad.parse_mode && String(ad.parse_mode).toUpperCase() !== 'HTML' ? esc(desc) : desc);
   return parts.join('\n\n');
 }
+
 function buildReplyMarkup(ad) {
   try {
     if (ad.reply_markup) {
@@ -284,6 +306,7 @@ function buildReplyMarkup(ad) {
   }
   return null;
 }
+
 async function sendAd(chatId, ad) {
   const markup = buildReplyMarkup(ad);
   const html = buildHtmlBody(ad) || esc(ad.title || 'Advertisement');
@@ -342,35 +365,7 @@ function pubUsername(ch) {
   u = u.replace(/^https?:\/\/t\.me\//i, '').replace(/^@/, '').split(/[/?]/)[0];
   return /^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(u) ? u : null;
 }
-function chatTarget(ch) {
-  const id = String((ch && ch.chatId) || '').trim();
-  if (id) return id;
-  const u = pubUsername(ch);
-  return u ? `@${u}` : null;
-}
-function platformMatches(platform, type) {
-  const p = String(platform || '').toUpperCase();
-  if (p.includes('&') || (p.includes('CHANNEL') && p.includes('GROUP'))) return true;
-  if (p.includes('GROUP')) return type === 'Group';
-  if (p.includes('CHANNEL')) return type === 'Channel';
-  return type === 'Channel';
-}
-function viewEligible(ch) {
-  if (ch.type !== 'Channel') return false;
-  return !!pubUsername(ch) || state.mtActive;
-}
-const NICHES = {
-  'Tech & Crypto': ['tech', 'crypto', 'bitcoin', 'btc', 'eth', 'blockchain', 'nft', 'token', 'airdrop', 'web3', 'trading', 'binance', 'defi', 'wallet', 'software', 'coding', 'developer', 'ai', 'vpn', 'hosting', 'gadget', 'bot', 'earn'],
-  'Apps & Games': ['app', 'apps', 'game', 'games', 'gaming', 'apk', 'android', 'ios', 'download', 'install', 'mod', 'pubg', 'free fire', 'ludo', 'esports', 'mobile', 'play store'],
-  'Offers & Shopping': ['offer', 'discount', 'sale', 'shop', 'shopping', 'deal', 'coupon', 'promo', 'cashback', 'buy', 'order', 'price', 'delivery', 'store', 'voucher', 'daraz', 'off', 'bundle'],
-};
-function nicheMatches(ch, ad) {
-  const niche = ch.aiNiche || 'All Safe Ads';
-  const kws = NICHES[niche];
-  if (!kws) return true;
-  const text = `${ad.title || ''} ${stripHtml(ad.desc || '')}`.toLowerCase();
-  return kws.some((k) => new RegExp(`\\b${escRe(k)}`, 'i').test(text));
-}
+
 const shouldPin = (ch, mode) => (mode === 'Smart AI' ? ch && ch.aiAutoPin === true : ch && ch.selfAutoPin === true);
 
 function normTracking(t, ad) {
@@ -385,16 +380,19 @@ function normTracking(t, ad) {
   const totalViews = Number(t.totalViews) || (mode === 'views_only' ? Number(ad.packageValue) || 0 : 0);
   return { mode, days, dailyViews, totalViews, hasDaysLimit };
 }
+
 function targetViewsOf(tr, bc) {
   if (bc && Number(bc.targetViews) > 0) return Number(bc.targetViews);
   if (tr.totalViews > 0) return tr.totalViews;
   if (tr.dailyViews > 0 && tr.days > 0) return tr.dailyViews * tr.days;
   return 0;
 }
+
 function nextRepostOf(bc, tr) {
   if (!tr.hasDaysLimit) return 0;
   return Number(bc.nextRepostAt) || ((Number(bc.lastRepostAt) || Number(bc.timestamp) || Date.now()) + DAY_MS);
 }
+
 function computeEarned(bc, tr, total) {
   if (tr.mode === 'days_only') {
     if (total > 0) return r2((total / 1000) * state.rate);
@@ -404,6 +402,7 @@ function computeEarned(bc, tr, total) {
   const eff = target > 0 ? Math.min(total, target) : total;
   return r2((eff / 1000) * state.rate);
 }
+
 function isComplete(bc, tr, total, now) {
   const daysDone = tr.hasDaysLimit && tr.days > 0 && (Number(bc.currentCycleDay) || 1) >= tr.days && now >= nextRepostOf(bc, tr);
   const viewsDone = targetViewsOf(tr, bc) > 0 && total >= targetViewsOf(tr, bc);
@@ -411,6 +410,7 @@ function isComplete(bc, tr, total, now) {
   if (tr.mode === 'days_only') return daysDone;
   return daysDone || (tr.totalViews > 0 && total >= tr.totalViews);
 }
+
 function progressRatio(bc, tr, total, now) {
   const target = targetViewsOf(tr, bc);
   if (target > 0) return total / target;
@@ -427,6 +427,7 @@ function parseCount(str) {
   if (m[2]) n *= /k/i.test(m[2]) ? 1e3 : 1e6;
   return Math.round(n);
 }
+
 async function fetchEmbed(username, msgId) {
   const url = `https://t.me/${encodeURIComponent(username)}/${msgId}?embed=1`;
   const ctl = new AbortController();
@@ -446,21 +447,24 @@ async function fetchEmbed(username, msgId) {
 
 async function initMtproto() {
   const { TG_API_ID, TG_API_HASH, TG_SESSION_STRING } = process.env;
-  if (!(TG_API_ID && TG_API_HASH && TG_SESSION_STRING)) { log('INFO', 'MTProto not configured (private-channel views disabled)'); return; }
+  state.mtConfigured = Boolean(TG_API_ID && TG_API_HASH && TG_SESSION_STRING);
+  if (!state.mtConfigured) { log('INFO', 'MTProto not configured (private-channel views disabled)'); return; }
   try {
     const lib = require('telegram');
     const { StringSession } = require('telegram/sessions');
     const client = new lib.TelegramClient(new StringSession(TG_SESSION_STRING), Number(TG_API_ID), TG_API_HASH, { connectionRetries: 5 });
     await client.connect();
-    if (!(await client.checkAuthorization())) throw new Error('session is not authorised');
+    if (!(await client.checkAuthorization())) throw new Error('MTProto session is not authorized');
     await client.getDialogs({ limit: 500 });
-    mt.client = client; mt.lib = lib; state.mtActive = true;
+    mt.client = client; mt.lib = lib; state.mtActive = true; state.mtError = null;
     log('INFO', 'MTProto active');
   } catch (e) {
     state.mtActive = false;
+    state.mtError = scrub(e);
     log('ERROR', 'MTProto init failed (continuing without it):', e);
   }
 }
+
 async function mtProbe(chatId, msgId, isChannel) {
   const { Api } = mt.lib;
   const key = Number(chatId);
@@ -480,6 +484,7 @@ async function mtProbe(chatId, msgId, isChannel) {
   }
   return { exists: true, views };
 }
+
 async function forwardProbe(chatId, msgId) {
   if (!CFG.LOG_CHAT_ID) return { exists: null, views: null };
   try {
@@ -491,8 +496,9 @@ async function forwardProbe(chatId, msgId) {
     return { exists: null, views: null };
   }
 }
+
 async function probeOnce(bc, ch) {
-  const isChannel = ch.type === 'Channel';
+  const isChannel = ch.type !== 'Group';
   const user = pubUsername(ch);
   if (isChannel && user) {
     const r = await fetchEmbed(user, bc.telegramMessageId);
@@ -506,6 +512,7 @@ async function probeOnce(bc, ch) {
   }
   return forwardProbe(bc.chatId, bc.telegramMessageId);
 }
+
 async function probePost(bc, ch) {
   let r = await probeOnce(bc, ch);
   if (r.exists === false) {
@@ -517,146 +524,21 @@ async function probePost(bc, ch) {
 }
 
 function botLostError(e) {
-  return /not enough rights|have no rights|chat not found|bot was kicked|not a member|CHAT_WRITE_FORBIDDEN|bot is not a member|CHAT_ADMIN_REQUIRED/i.test(e.message) || e.code === 403;
+  return /not enough rights|have no rights|chat not found|bot was kicked|not a member|CHAT_WRITE_FORBIDDEN|bot is not a member|CHAT_ADMIN_REQUIRED|PEER_ID_INVALID|forbidden/i.test(String(e && e.message ? e.message : e)) || (e && e.code === 403);
 }
-async function markBotLost(chatId, channelDocId, ch, publisherId, name) {
+
+async function markBotLost(chatId, channelDocId, ch, publisherId, name, reason) {
   try {
     if (channelDocId) await fs.collection('channels').doc(channelDocId).update({ botHasAdmin: false });
     if (chatId) await rtdb.ref(`channel_registry/${chatId}`).update({ botHasAdmin: false });
   } catch (e) { log('WARN', 'markBotLost write failed:', e); }
   if (!ch || ch.botHasAdmin !== false) {
-    await notify(publisherId, 'Bot Removed ⚠️', `The bot is no longer an admin in "${name || chatId}". Re-add it as admin to keep receiving ads.`);
+    await notify(
+      publisherId,
+      'Bot Admin Access Removed',
+      `Administrator access for the bot was removed in "${name || chatId}". ${reason || 'Please re-add the bot as an administrator with Post and Delete permissions to continue receiving ads.'}`
+    );
   }
-}
-
-async function publishAdToChannel(ad, ch) {
-  const target = chatTarget(ch);
-  const adRef = fs.collection('ads').doc(ad.id);
-
-  const claimed = await fs.runTransaction(async (tx) => {
-    const s = await tx.get(adRef);
-    if (!s.exists || s.data().status !== 'PROCESSING') return false;
-    const busy = await tx.get(fs.collection('broadcast_orders').where('channelId', '==', ch.id).where('status', '==', 'Broadcasting').limit(1));
-    if (!busy.empty) return false;
-    tx.update(adRef, { status: 'ACTIVE', assignedPublisherId: ch.publisherId || '', assignedPublisherName: ch.publisherName || '', assignedChannelId: String(target) });
-    return true;
-  });
-  if (!claimed) return { ok: false, reason: 'claim-lost' };
-
-  const rollback = () => adRef.update({
-    status: 'PROCESSING',
-    assignedPublisherId: FV.delete(), assignedPublisherName: FV.delete(), assignedChannelId: FV.delete(),
-    telegramMessageId: FV.delete(), publishedAt: FV.delete(),
-  }).catch((e) => log('ERROR', `ROLLBACK FAILED for ad ${ad.id}:`, e));
-
-  let msgId;
-  try { msgId = await sendAd(target, ad); }
-  catch (e) {
-    log('WARN', `Post failed ad=${ad.id} chat=${target}: ${scrub(e)}`);
-    await rollback();
-    if (botLostError(e)) await markBotLost(String(target), ch.id, ch, ch.publisherId, ch.name);
-    return { ok: false, reason: 'telegram', botLost: botLostError(e) };
-  }
-
-  const now = Date.now();
-  const tracking = normTracking(ad.tracking, ad);
-  const targetViews = targetViewsOf(tracking, null);
-  const estReward = tracking.mode === 'days_only' && targetViews === 0
-    ? r2(tracking.days * CFG.DAYS_ONLY_MIN_PER_DAY)
-    : r2((targetViews / 1000) * state.rate);
-  const bcRef = fs.collection('broadcast_orders').doc();
-  const bcData = {
-    adId: ad.id, adCode: ad.adCode || '', title: ad.title || '', desc: ad.desc || '', bannerUrl: ad.bannerUrl || '',
-    publisherId: ch.publisherId || '', publisherCode: ch.publisherCode || '', publisherName: ch.publisherName || '',
-    channelId: ch.id, channelCode: ch.channelCode || '', chatId: String(target), channelName: ch.name || '',
-    modeUsed: 'Smart AI', targetViews, deliveredViews: 0, estReward,
-    status: 'Broadcasting', rewardCredited: false, postDeleted: false,
-    telegramMessageId: msgId, tracking,
-    currentCycleDay: 1, cycleViewsOffset: 0, lastRepostAt: now,
-    nextRepostAt: tracking.hasDaysLimit ? now + DAY_MS : null,
-    failReason: '', date: dateStr(now), timestamp: now,
-  };
-  let saved = false;
-  for (let i = 0; i < 3 && !saved; i++) {
-    try {
-      const b = fs.batch();
-      b.set(bcRef, bcData);
-      b.update(adRef, { telegramMessageId: msgId, publishedAt: now, deliveredCount: 0 });
-      b.update(fs.collection('channels').doc(ch.id), { postsCount: FV.increment(1) });
-      await b.commit();
-      saved = true;
-    } catch (e) { log('WARN', `Order persist attempt ${i + 1} failed:`, e); await sleep(1000 * (i + 1)); }
-  }
-  if (!saved) {
-    await tgDelete(target, msgId);
-    await rollback();
-    return { ok: false, reason: 'persist' };
-  }
-
-  if (ch.aiAutoPin === true) await tgPin(target, msgId);
-  await notify(ad.userId, 'Campaign Live 🚀', `Your ad "${ad.title || ad.adCode}" is now live on ${ch.name || 'a channel'}.`, ad.id);
-  await notify(ch.publisherId, 'New Ad Published', `Smart AI posted "${ad.title || ad.adCode}" to ${ch.name || 'your channel'}.`, ad.id);
-  await logActivity('New Campaign Live', `${ad.title || ad.adCode} is now live on ${ch.name || 'a channel'}`, 'campaign', '#2563eb');
-  log('INFO', `Published ad ${ad.adCode || ad.id} -> ${ch.name || target} (msg ${msgId})`);
-  return { ok: true };
-}
-
-async function runAiPublisher() {
-  if (W.ai.isRunning) return;
-  W.ai.isRunning = true;
-  try {
-    if (!state.botToken) return;
-    const adsSnap = await fs.collection('ads').where('status', '==', 'PROCESSING').get();
-    if (adsSnap.empty) return;
-
-    const [chSnap, activeSnap] = await Promise.all([
-      fs.collection('channels').where('status', '==', 'Connected').get(),
-      fs.collection('broadcast_orders').where('status', '==', 'Broadcasting').get(),
-    ]);
-    state.activeBroadcasts = activeSnap.size;
-    const busy = new Set();
-    activeSnap.forEach((d) => { const b = d.data(); if (b.channelId) busy.add('id:' + b.channelId); if (b.chatId) busy.add('chat:' + b.chatId); });
-
-    const channels = chSnap.docs.map((d) => ({ id: d.id, ...d.data() })).filter((c) =>
-      (c.publishMode === 'ai' || c.publishMode === 'admin') &&
-      c.botHasAdmin !== false && c.receiveAds !== false && chatTarget(c) && c.publisherId);
-
-    const quietNow = dhakaHour() >= 0 && dhakaHour() <= 6;
-    const ads = adsSnap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
-
-    for (const ad of ads) {
-      try {
-        const tracking = normTracking(ad.tracking, ad);
-        const needsViews = tracking.mode !== 'days_only';
-
-        let excluded = new Set();
-        if ((ad.retryCount || 0) > 0) {
-          const failed = await fs.collection('broadcast_orders').where('adId', '==', ad.id).get();
-          failed.forEach((d) => { const b = d.data(); if (b.status === 'Failed' && b.channelId) excluded.add(b.channelId); });
-        }
-        const ownerPub = String(ad.userId || '').replace(/^TG_/, 'PUB_');
-
-        const candidates = channels.filter((c) =>
-          !busy.has('id:' + c.id) && !busy.has('chat:' + chatTarget(c)) &&
-          !excluded.has(c.id) && c.publisherId !== ownerPub &&
-          platformMatches(ad.platform, c.type) &&
-          (!needsViews || viewEligible(c)) &&
-          !(c.aiQuietHours !== false && quietNow) &&
-          nicheMatches(c, ad));
-        if (!candidates.length) continue;
-
-        shuffle(candidates).sort((a, b) => (a.postsCount || 0) - (b.postsCount || 0));
-
-        for (const ch of candidates.slice(0, 3)) {
-          const res = await publishAdToChannel(ad, ch);
-          if (res.ok) { busy.add('id:' + ch.id); busy.add('chat:' + chatTarget(ch)); state.activeBroadcasts++; break; }
-          if (res.reason === 'claim-lost') break;
-          if (res.botLost) ch.botHasAdmin = false;
-        }
-      } catch (e) { log('ERROR', `AI worker failed for ad ${ad.id}:`, e); }
-    }
-  } catch (e) { log('ERROR', 'AI worker cycle failed:', e); }
-  finally { W.ai.isRunning = false; }
 }
 
 function makeCtx() {
@@ -676,33 +558,82 @@ function makeCtx() {
   };
 }
 
+async function ensureBotIdentity() {
+  if (state.botId) return state.botId;
+  const me = await tgCall('getMe', {});
+  state.botId = me.id;
+  state.botUsername = me.username || '';
+  return state.botId;
+}
+
 async function checkBotAdmin(bc, ch) {
   const key = String(bc.chatId);
-  if (Date.now() - (state.adminCheckAt.get(key) || 0) < CFG.ADMIN_CHECK_MS) return;
-  state.adminCheckAt.set(key, Date.now());
   try {
-    const me = await tgCall('getMe', {});
-    state.botId = me.id;
-    const m = await tgCall('getChatMember', { chat_id: bc.chatId, user_id: me.id });
-    if (m.status === 'administrator' || m.status === 'creator') return;
-    await markBotLost(key, bc.channelId, ch, bc.publisherId, bc.channelName);
+    const botId = await ensureBotIdentity();
+    const m = await tgCall('getChatMember', { chat_id: bc.chatId, user_id: botId });
+    if (!m || !['administrator', 'creator'].includes(m.status)) {
+      return {
+        ok: false,
+        reason: 'The bot was removed from administrator rights during an active campaign.',
+      };
+    }
+    if (m.status === 'administrator') {
+      const isGroup = ch && ch.type === 'Group';
+      if (!isGroup && (m.can_post_messages === false || m.can_delete_messages === false)) {
+        return {
+          ok: false,
+          reason: 'Required channel administrator permissions (Post or Delete Messages) were revoked for the bot during an active campaign.',
+        };
+      }
+      if (isGroup && m.can_delete_messages === false) {
+        return {
+          ok: false,
+          reason: 'Required group administrator permission (Delete Messages) was revoked for the bot during an active campaign.',
+        };
+      }
+    }
+    return { ok: true };
   } catch (e) {
-    if (/chat not found|bot was kicked|not a member|PEER_ID_INVALID|forbidden/i.test(e.message) || e.code === 403) {
-      await markBotLost(key, bc.channelId, ch, bc.publisherId, bc.channelName);
-    } else log('WARN', `Admin check skipped for ${key}:`, e);
+    if (botLostError(e)) {
+      return {
+        ok: false,
+        reason: 'The bot was kicked or removed from the channel/group during an active campaign.',
+      };
+    }
+    log('WARN', `Admin check skipped for ${key}:`, e);
+    return { ok: true, transientError: true };
   }
 }
 
-async function failBroadcast(bc, ad, total, now) {
+async function failBroadcast(bc, ad, total, now, customReason) {
+  const reason = customReason || 'The sponsored post was deleted early by the publisher before campaign completion.';
   const bcRef = fs.collection('broadcast_orders').doc(bc.id);
   const claimed = await claimTransition(bcRef, 'Broadcasting', {
-    status: 'Failed', failReason: 'Post deleted early by publisher', postDeleted: true, deletedAt: now, deliveredViews: total, rewardCredited: false,
+    status: 'Failed',
+    failReason: reason,
+    postDeleted: true,
+    deletedAt: now,
+    deliveredViews: total,
+    estReward: 0,
+    rewardCredited: false,
   });
-  if (!claimed) return;
-  log('WARN', `Early deletion: order ${bc.id} (${bc.adCode})`);
-  await notify(bc.publisherId, 'Policy Violation ⚠️', `You deleted the ad "${bc.title || bc.adCode}" before the campaign finished. No reward will be credited.`, bc.adId);
-  await logActivity('Campaign Interrupted', `${bc.title || bc.adCode} was removed early by the publisher`, 'warning', '#ef4444');
-  if (!ad) return;
+  if (!claimed) return false;
+
+  log('WARN', `Campaign failed: order=${bc.id} (${bc.adCode || 'N/A'}) reason="${reason}"`);
+  await notify(
+    bc.publisherId,
+    'Campaign Policy Violation',
+    `Your campaign "${bc.title || bc.adCode}" was terminated: ${reason} No reward was credited.`,
+    bc.adId
+  );
+  await logActivity(
+    'Campaign Terminated',
+    `${bc.title || bc.adCode} was terminated (${reason})`,
+    'warning',
+    '#ef4444'
+  );
+
+  if (!ad) return true;
 
   const tr = normTracking(bc.tracking || ad.tracking, ad);
   const ratio = progressRatio(bc, tr, total, now);
@@ -710,16 +641,35 @@ async function failBroadcast(bc, ad, total, now) {
 
   if (ratio < 0.2 && (ad.retryCount || 0) < 1) {
     const ok = await claimTransition(adRef, 'ACTIVE', {
-      status: 'PROCESSING', retryCount: 1, deliveredCount: 0,
-      assignedPublisherId: FV.delete(), assignedPublisherName: FV.delete(), assignedChannelId: FV.delete(),
-      telegramMessageId: FV.delete(), publishedAt: FV.delete(),
+      status: 'PROCESSING',
+      retryCount: 1,
+      deliveredCount: 0,
+      failReason: reason,
+      assignedPublisherId: FV.delete(),
+      assignedPublisherName: FV.delete(),
+      assignedChannelId: FV.delete(),
+      telegramMessageId: FV.delete(),
+      publishedAt: FV.delete(),
     });
-    if (ok) await notify(ad.userId, 'Campaign Reassigned', `Your ad "${ad.title || ad.adCode}" was interrupted and is being assigned to another publisher.`, ad.id);
-    return;
+    if (ok) {
+      await notify(
+        ad.userId,
+        'Campaign Reassigned',
+        `Your campaign "${ad.title || ad.adCode}" was interrupted (${reason}) and has been returned to the queue for another publisher.`,
+        ad.id
+      );
+    }
+    return true;
   }
 
-  const ok = await claimTransition(adRef, 'ACTIVE', { status: 'FAILED', deliveredCount: total, failedAt: now });
-  if (!ok) return;
+  const ok = await claimTransition(adRef, 'ACTIVE', {
+    status: 'FAILED',
+    deliveredCount: total,
+    failReason: reason,
+    failedAt: now,
+  });
+  if (!ok) return true;
+
   const amount = r2(ad.amount);
   if (!ad.isFreeReferralAd && amount > 0) {
     let credited = false;
@@ -731,18 +681,37 @@ async function failBroadcast(bc, ad, total, now) {
       try {
         const trxCode = await genCode('TRX');
         await fs.collection('transactions').doc(`refund_${ad.id}`).set({
-          userId: ad.userId, advertiserId: ad.advertiserId || '', userName: ad.userName || '',
-          type: 'Ad Refund', gateway: 'Wallet Credit', amount, trxCode, referenceHash: ad.adCode || '',
-          status: 'Completed', date: dateStr(now), timestamp: now,
+          userId: ad.userId,
+          advertiserId: ad.advertiserId || '',
+          userName: ad.userName || '',
+          type: 'Ad Refund',
+          gateway: 'Wallet Credit',
+          amount,
+          trxCode,
+          referenceHash: ad.adCode || '',
+          status: 'Completed',
+          date: dateStr(now),
+          timestamp: now,
         });
       } catch (e) { log('ERROR', `Refund ledger write failed for ${ad.id}:`, e); }
-      await notify(ad.userId, 'Campaign Failed - Refunded', `Your ad "${ad.title || ad.adCode}" could not be completed. $${amount.toFixed(2)} was returned to your wallet.`, ad.id);
+      await notify(
+        ad.userId,
+        'Campaign Failed - Refunded',
+        `Your campaign "${ad.title || ad.adCode}" could not be completed (${reason}). $${amount.toFixed(2)} has been refunded to your wallet.`,
+        ad.id
+      );
     } else {
       log('ERROR', `REFUND NOT CREDITED for ad ${ad.id} (${amount} USD) - manual action required`);
     }
   } else {
-    await notify(ad.userId, 'Campaign Failed', `Your ad "${ad.title || ad.adCode}" could not be completed.`, ad.id);
+    await notify(
+      ad.userId,
+      'Campaign Failed',
+      `Your campaign "${ad.title || ad.adCode}" could not be completed (${reason}).`,
+      ad.id
+    );
   }
+  return true;
 }
 
 async function completeBroadcast(bc, ad, tr, total, now, alreadyDeleted) {
@@ -767,7 +736,11 @@ async function completeBroadcast(bc, ad, tr, total, now, alreadyDeleted) {
 
   const b = fs.batch();
   b.update(fs.collection('broadcast_orders').doc(bc.id), {
-    status: 'Completed', rewardCredited: true, creditedAt: now, completedAt: now, deliveredViews: total,
+    status: 'Completed',
+    rewardCredited: true,
+    creditedAt: now,
+    completedAt: now,
+    deliveredViews: total,
     ...(finalReward > 0 ? { estReward: finalReward } : {}),
   });
   if (ad) b.update(fs.collection('ads').doc(ad.id), { status: 'COMPLETED', deliveredCount: total, completedAt: now });
@@ -790,18 +763,42 @@ async function completeBroadcast(bc, ad, tr, total, now, alreadyDeleted) {
     }
   } catch (e) { log('WARN', `Auto-delete step failed for ${bc.id}:`, e); }
 
-  if (ad) await notify(ad.userId, 'Campaign Completed ✅', `Your ad "${ad.title || ad.adCode}" finished with ${total.toLocaleString('en-US')} views.`, ad.id);
-  await notify(pubId, 'Reward Credited 💰', `৳${finalReward.toFixed(2)} was added to your balance for "${bc.title || bc.adCode}".`, bc.adId);
+  if (ad) {
+    await notify(
+      ad.userId,
+      'Campaign Completed',
+      `Your campaign "${ad.title || ad.adCode}" finished successfully with ${total.toLocaleString('en-US')} verified views.`,
+      ad.id
+    );
+  }
+  await notify(
+    pubId,
+    'Reward Credited',
+    `৳${finalReward.toFixed(2)} has been credited to your balance for completing "${bc.title || bc.adCode}".`,
+    bc.adId
+  );
   await logActivity('Campaign Completed', `${bc.title || bc.adCode} delivered ${total.toLocaleString('en-US')} views`, 'check_circle', '#10b981');
 }
 
-async function repostCycle(bc, ad, ch, tr, msgViews, now) {
-  if (!ad) { log('WARN', `Cannot repost order ${bc.id}: ad ${bc.adId} missing`); return; }
+async function repostCycle(bc, ad, ch, tr, msgViews, now, total) {
+  if (!ad) { log('WARN', `Cannot repost order ${bc.id}: ad ${bc.adId} missing`); return false; }
   const bcRef = fs.collection('broadcast_orders').doc(bc.id);
   const newOffset = (Number(bc.cycleViewsOffset) || 0) + msgViews;
   const nextDay = (Number(bc.currentCycleDay) || 1) + 1;
 
-  const newMsgId = await sendAd(bc.chatId, ad);
+  let newMsgId;
+  try {
+    newMsgId = await sendAd(bc.chatId, ad);
+  } catch (e) {
+    if (botLostError(e)) {
+      const reason = 'The bot could not repost the multi-day campaign because administrator rights were revoked.';
+      await markBotLost(String(bc.chatId), bc.channelId, ch, bc.publisherId, bc.channelName, reason);
+      await failBroadcast(bc, ad, total, now, reason);
+      return false;
+    }
+    throw e;
+  }
+
   try {
     await bcRef.update({ telegramMessageId: newMsgId, currentCycleDay: nextDay, cycleViewsOffset: newOffset, lastRepostAt: now, nextRepostAt: now + DAY_MS });
   } catch (e) {
@@ -811,21 +808,39 @@ async function repostCycle(bc, ad, ch, tr, msgViews, now) {
   await tgDelete(bc.chatId, bc.telegramMessageId);
   if (shouldPin(ch, bc.modeUsed)) await tgPin(bc.chatId, newMsgId);
   await fs.collection('ads').doc(ad.id).update({ telegramMessageId: newMsgId }).catch(() => {});
-  await notify(bc.publisherId, 'Ad Reposted 🔁', `Day ${nextDay}/${tr.days} of "${bc.title || bc.adCode}" was reposted automatically.`, bc.adId);
+  await notify(
+    bc.publisherId,
+    'Ad Reposted',
+    `Day ${nextDay} of ${tr.days} for "${bc.title || bc.adCode}" has been reposted automatically.`,
+    bc.adId
+  );
   log('INFO', `Reposted order ${bc.id} day ${nextDay}/${tr.days}`);
+  return true;
 }
 
-async function processBroadcast(doc, ctx) {
+async function processBroadcast(doc, ctx, stats) {
   const bc = { id: doc.id, ...doc.data() };
   if (bc.status !== 'Broadcasting') return;
-  if (!bc.chatId || !bc.telegramMessageId) { log('WARN', `Order ${bc.id} missing chatId/telegramMessageId`); return; }
+  if (!bc.chatId || !bc.telegramMessageId) {
+    log('WARN', `Order ${bc.id} missing chatId/telegramMessageId`);
+    return;
+  }
+
+  stats.checked++;
   const now = Date.now();
   const chDoc = await ctx.getChannel(bc.channelId);
   const ch = chDoc || { type: 'Channel', username: '', chatId: bc.chatId };
   const ad = await ctx.getAd(bc.adId);
   const tr = normTracking(bc.tracking || (ad && ad.tracking), ad || bc);
 
-  await checkBotAdmin(bc, chDoc);
+  const adminCheck = await checkBotAdmin(bc, chDoc);
+  if (!adminCheck.ok) {
+    stats.botLostDetected++;
+    await markBotLost(String(bc.chatId), bc.channelId, chDoc, bc.publisherId, bc.channelName, adminCheck.reason);
+    const failed = await failBroadcast(bc, ad, Number(bc.deliveredViews) || 0, now, adminCheck.reason);
+    if (failed) stats.failed++;
+    return;
+  }
 
   const probe = await probePost(bc, ch);
   const offset = Number(bc.cycleViewsOffset) || 0;
@@ -835,8 +850,20 @@ async function processBroadcast(doc, ctx) {
   const total = offset + msgViews;
 
   if (probe.exists === false) {
-    if (isComplete(bc, tr, total, now)) return completeBroadcast(bc, ad, tr, total, now, true);
-    return failBroadcast(bc, ad, total, now);
+    if (isComplete(bc, tr, total, now)) {
+      await completeBroadcast(bc, ad, tr, total, now, true);
+      stats.completed++;
+      return;
+    }
+    const failed = await failBroadcast(
+      bc,
+      ad,
+      total,
+      now,
+      'The sponsored post was deleted early by the publisher before campaign completion.'
+    );
+    if (failed) stats.failed++;
+    return;
   }
 
   const earned = computeEarned(bc, tr, total);
@@ -845,61 +872,223 @@ async function processBroadcast(doc, ctx) {
     b.update(fs.collection('broadcast_orders').doc(bc.id), { deliveredViews: total, estReward: earned });
     if (ad && (Number(ad.deliveredCount) || 0) !== total) b.update(fs.collection('ads').doc(ad.id), { deliveredCount: total });
     await b.commit();
-    bc.deliveredViews = total; bc.estReward = earned;
+    bc.deliveredViews = total;
+    bc.estReward = earned;
     if (ad) ad.deliveredCount = total;
+    stats.updated++;
   }
 
-  if (isComplete(bc, tr, total, now)) return completeBroadcast(bc, ad, tr, total, now, false);
+  if (isComplete(bc, tr, total, now)) {
+    await completeBroadcast(bc, ad, tr, total, now, false);
+    stats.completed++;
+    return;
+  }
 
   if (tr.hasDaysLimit && (Number(bc.currentCycleDay) || 1) < tr.days && now >= nextRepostOf(bc, tr)) {
-    await repostCycle(bc, ad, chDoc, tr, msgViews, now);
+    const okRepost = await repostCycle(bc, ad, chDoc, tr, msgViews, now, total);
+    if (okRepost) stats.reposted++;
+    else stats.failed++;
   }
 }
 
 async function runTracker() {
   if (W.tracker.isRunning) return;
   W.tracker.isRunning = true;
+  const startedAt = Date.now();
+  state.lastRunAt = startedAt;
+  const stats = {
+    checked: 0,
+    updated: 0,
+    completed: 0,
+    failed: 0,
+    botLostDetected: 0,
+    reposted: 0,
+    errors: 0,
+  };
   try {
-    if (!state.botToken) { log('WARN', 'Tracker skipped: bot token not loaded'); return; }
+    if (!state.botToken) {
+      state.lastError = 'Bot token is not loaded in RTDB or environment variables.';
+      log('WARN', 'Tracker skipped: bot token not loaded');
+      return;
+    }
     const snap = await fs.collection('broadcast_orders').where('status', '==', 'Broadcasting').get();
     state.activeBroadcasts = snap.size;
     const ctx = makeCtx();
     for (const doc of snap.docs) {
-      try { await processBroadcast(doc, ctx); }
-      catch (e) { log('ERROR', `Tracker failed for order ${doc.id}:`, e); }
+      try {
+        await processBroadcast(doc, ctx, stats);
+      } catch (e) {
+        stats.errors++;
+        state.lastError = scrub(e);
+        log('ERROR', `Tracker failed for order ${doc.id}:`, e);
+      }
       await sleep(300);
     }
     state.lastSyncAt = Date.now();
-  } catch (e) { log('ERROR', 'Tracker cycle failed:', e); }
-  finally { W.tracker.isRunning = false; }
+    if (stats.errors === 0) state.lastError = null;
+    state.lastCycleStats = stats;
+  } catch (e) {
+    stats.errors++;
+    state.lastError = scrub(e);
+    state.lastCycleStats = stats;
+    log('ERROR', 'Tracker cycle failed:', e);
+  } finally {
+    state.lastDurationMs = Date.now() - startedAt;
+    W.tracker.isRunning = false;
+  }
 }
 
 const app = express();
 app.disable('x-powered-by');
+
 app.get(['/', '/health'], (req, res) => {
   res.status(200).json({
     ok: true,
-    uptime: Math.round(process.uptime()),
+    mode: 'TRACKER_ONLY',
+    uptimeSeconds: Math.round(process.uptime()),
     activeBroadcasts: state.activeBroadcasts,
     botTokenLoaded: !!state.botToken,
     mtprotoActive: state.mtActive,
     lastSyncAt: state.lastSyncAt ? new Date(state.lastSyncAt).toISOString() : null,
   });
 });
+
+app.get('/check-api', async (req, res) => {
+  const problems = [];
+  let firestoreOk = false;
+  let firestoreError = null;
+  let rtdbOk = false;
+  let rtdbError = null;
+  let botApiOk = false;
+  let botApiError = null;
+
+  try {
+    const snap = await Promise.race([
+      fs.collection('broadcast_orders').where('status', '==', 'Broadcasting').limit(1).get(),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('Firestore check timed out')), 7000)),
+    ]);
+    firestoreOk = Boolean(snap);
+  } catch (e) {
+    firestoreError = scrub(e);
+    problems.push(`Firestore error: ${firestoreError}`);
+  }
+
+  try {
+    await Promise.race([
+      rtdb.ref('platform_settings/publisherRatePer1K').once('value'),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('RTDB check timed out')), 7000)),
+    ]);
+    rtdbOk = true;
+  } catch (e) {
+    rtdbError = scrub(e);
+    problems.push(`Realtime Database error: ${rtdbError}`);
+  }
+
+  if (!state.botToken) {
+    botApiError = 'Bot token is not configured in RTDB or BOT_TOKEN environment variable.';
+    problems.push(botApiError);
+  } else {
+    try {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 7000);
+      try {
+        const tgRes = await fetch(`https://api.telegram.org/bot${state.botToken}/getMe`, { signal: ctl.signal });
+        const tgJson = await tgRes.json().catch(() => ({}));
+        if (tgJson && tgJson.ok && tgJson.result) {
+          botApiOk = true;
+          state.botId = tgJson.result.id;
+          state.botUsername = tgJson.result.username || '';
+        } else {
+          botApiError = (tgJson && tgJson.description) || `Telegram API returned HTTP ${tgRes.status}`;
+          problems.push(`Telegram Bot API error: ${botApiError}`);
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (e) {
+      botApiError = scrub(e);
+      problems.push(`Telegram Bot API unreachable: ${botApiError}`);
+    }
+  }
+
+  if (state.mtConfigured && !state.mtActive) {
+    problems.push(`MTProto is configured but inactive: ${state.mtError || 'Unknown connection error'}`);
+  }
+
+  const now = Date.now();
+  const staleThresholdMs = CFG.TRACK_INTERVAL_MS * 3;
+  const trackerStale = state.lastRunAt > 0 && (now - state.lastRunAt) > staleThresholdMs && !W.tracker.isRunning;
+  if (trackerStale) {
+    problems.push(`Tracker loop appears delayed (last run was ${Math.round((now - state.lastRunAt) / 1000)}s ago).`);
+  }
+  if (state.lastError) {
+    problems.push(`Last tracker error: ${state.lastError}`);
+  }
+
+  const allOk = problems.length === 0;
+  res.status(allOk ? 200 : 503).json({
+    ok: allOk,
+    status: allOk ? 'HEALTHY' : 'ISSUE_DETECTED',
+    message: allOk
+      ? 'All systems are live and operating normally.'
+      : `Detected ${problems.length} issue(s) requiring attention.`,
+    mode: 'TRACKER_ONLY',
+    autoPublishEnabled: false,
+    serverTimeUtc: new Date(now).toISOString(),
+    serverTimeDhaka: dhakaTimeStr(now),
+    uptimeSeconds: Math.round(process.uptime()),
+    checks: {
+      firebase: {
+        ok: firestoreOk && rtdbOk,
+        firestoreOk,
+        firestoreError,
+        rtdbOk,
+        rtdbError,
+      },
+      telegramBot: {
+        ok: botApiOk,
+        tokenLoaded: !!state.botToken,
+        botId: state.botId,
+        botUsername: state.botUsername ? `@${state.botUsername}` : null,
+        error: botApiError,
+      },
+      mtproto: {
+        configured: state.mtConfigured,
+        active: state.mtActive,
+        error: state.mtError,
+      },
+      trackerWorker: {
+        runningNow: W.tracker.isRunning,
+        intervalSeconds: Math.round(CFG.TRACK_INTERVAL_MS / 1000),
+        adminCheckIntervalSeconds: Math.round(CFG.TRACK_INTERVAL_MS / 1000),
+        activeBroadcasts: state.activeBroadcasts,
+        lastRunAt: state.lastRunAt ? new Date(state.lastRunAt).toISOString() : null,
+        lastSyncAt: state.lastSyncAt ? new Date(state.lastSyncAt).toISOString() : null,
+        lastDurationMs: state.lastDurationMs,
+        lastCycleStats: state.lastCycleStats,
+        lastError: state.lastError,
+      },
+      config: {
+        ratePer1KBDT: state.rate,
+        logChatConfigured: !!CFG.LOG_CHAT_ID,
+      },
+    },
+    problems,
+  });
+});
+
 const server = app.listen(CFG.PORT, '0.0.0.0', () => log('INFO', `HTTP server listening on :${CFG.PORT}`));
 
 (async () => {
   await initMtproto();
-  W.ai.timer = setInterval(runAiPublisher, CFG.AI_INTERVAL_MS);
   W.tracker.timer = setInterval(runTracker, CFG.TRACK_INTERVAL_MS);
-  setTimeout(runAiPublisher, 8000);
-  setTimeout(runTracker, 15000);
-  log('INFO', 'Workers scheduled (AI 60s, Tracker 90s)');
+  setTimeout(runTracker, 10000);
+  log('INFO', 'Tracker-only worker scheduled (every 90s)');
 })();
 
 async function shutdown(sig) {
   log('INFO', `${sig} received, shutting down`);
-  clearInterval(W.ai.timer); clearInterval(W.tracker.timer);
+  clearInterval(W.tracker.timer);
   const force = setTimeout(() => process.exit(0), 10000);
   try { if (mt.client) await mt.client.disconnect(); } catch (_) {}
   server.close(() => { clearTimeout(force); process.exit(0); });
