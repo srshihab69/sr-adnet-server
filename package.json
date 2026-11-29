@@ -1,0 +1,22 @@
+{
+  "name": "sr-adnet-cloud-worker",
+  "version": "1.0.0",
+  "description": "Smart AI publisher, real-view tracker, 24h repost and payout worker for SR AdNet (Express + Firebase Admin + Telegram)",
+  "main": "server.js",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "session": "node generate-session.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "firebase-admin": "^12.7.0"
+  },
+  "optionalDependencies": {
+    "telegram": "^2.26.22"
+  }
+}
