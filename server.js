@@ -1,17 +1,17 @@
 'use strict';
 try { require('dotenv').config(); } catch (_) {}
 
-const crypto = require('crypto');
 const express = require('express');
 const admin = require('firebase-admin');
 
 const DAY_MS = 86400000;
 const CFG = {
   PORT: Number(process.env.PORT) || 3000,
-  TG_DELAY_MS: Math.min(500, Math.max(300, Number(process.env.TG_DELAY_MS) || 400)),
-  TRACK_INTERVAL_MS: 90 * 1000,
+  TG_DELAY_MS: Math.min(500, Math.max(280, Number(process.env.TG_DELAY_MS) || 350)),
+  TRACK_INTERVAL_MS: 60 * 1000,
   CHANNEL_CHECK_INTERVAL_MS: 120 * 1000,
   ONLINE_WINDOW_MS: 3 * 60 * 1000,
+  TRACK_CONCURRENCY: 3,
   TZ: 'Asia/Dhaka',
   BDT_RATE: 130,
   DEFAULT_RATE_PER_1K: 20,
@@ -128,7 +128,7 @@ rtdb.ref('platform_settings/trackerBaseUrl').on('value', (snap) => {
   const v = snap.val();
   const envUrl = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || '').trim();
   const u = (typeof v === 'string' && v.trim()) || envUrl;
-  state.trackerBaseUrl = String(u || '').trim().replace(/\/+$/, '');
+  if (u) state.trackerBaseUrl = String(u).trim().replace(/\/+$/, '');
 }, (e) => log('ERROR', 'trackerBaseUrl listener failed:', e));
 
 rtdb.ref('platform_settings/publisherRatePer1K').on('value', (snap) => {
@@ -298,22 +298,35 @@ async function tgPin(chatId, messageId) {
   catch (e) {}
 }
 
-function buildTrackedUrl(adId, originalUrl, source) {
+function buildTrackedUrl(adId, originalUrl) {
   if (!state.trackerBaseUrl || !adId || !originalUrl) return originalUrl;
-  const clean = String(originalUrl).trim();
+  const clean = String(originalUrl).replace(/&amp;/gi, '&').trim();
   if (!/^https?:\/\/|^tg:\/\//i.test(clean) || clean.includes('/go/')) return clean;
   const token = Buffer.from(clean, 'utf8').toString('base64url');
-  return `${state.trackerBaseUrl}/go/${encodeURIComponent(adId)}?s=${source === 'btn' ? 'btn' : 'link'}&t=${token}`;
+  return `${state.trackerBaseUrl}/go/${encodeURIComponent(adId)}?t=${token}`;
 }
 
 function wrapTrackedHtml(html, adId) {
   if (!state.trackerBaseUrl || !adId || !html) return html;
-  return String(html).replace(/<a\s+([^>]*?)href=(["'])([^"']+)\2([^>]*)>/gi, (full, pre, q, url, post) => {
-    const clean = String(url || '').trim();
+  let out = String(html).replace(/<a\b([^>]*?)\bhref\s*=\s*(["'])([^"']+)\2([^>]*)>/gi, (full, pre, q, url, post) => {
+    const clean = String(url || '').replace(/&amp;/gi, '&').trim();
     if (!/^https?:\/\/|^tg:\/\//i.test(clean) || clean.includes('/go/')) return full;
-    const tracked = buildTrackedUrl(adId, clean, 'link');
-    return `<a ${pre}href=${q}${tracked}${q}${post}>`;
+    const tracked = buildTrackedUrl(adId, clean);
+    return `<a${pre} href=${q}${tracked}${q}${post}>`;
   });
+
+  const parts = out.split(/(<a\b[^>]*>[\s\S]*?<\/a>|<[^>]+>)/gi);
+  for (let i = 0; i < parts.length; i += 2) {
+    if (!parts[i]) continue;
+    parts[i] = parts[i].replace(/\b(https?:\/\/[^\s<>"'()]+)/gi, (rawUrl) => {
+      const clean = String(rawUrl).replace(/[.,;!?)]+$/, '');
+      const trail = rawUrl.slice(clean.length);
+      if (clean.includes('/go/')) return rawUrl;
+      const tracked = buildTrackedUrl(adId, clean);
+      return `<a href="${tracked}">${esc(clean)}</a>${trail}`;
+    });
+  }
+  return parts.join('');
 }
 
 function wrapTrackedMarkup(markup, adId) {
@@ -323,7 +336,7 @@ function wrapTrackedMarkup(markup, adId) {
       Array.isArray(row)
         ? row.map((btn) => {
             if (btn && btn.url && /^https?:\/\/|^tg:\/\//i.test(String(btn.url)) && !String(btn.url).includes('/go/')) {
-              return { ...btn, url: buildTrackedUrl(adId, String(btn.url), 'btn') };
+              return { ...btn, url: buildTrackedUrl(adId, String(btn.url)) };
             }
             return btn;
           })
@@ -580,10 +593,18 @@ function extractEmbedReactions(html) {
     let emoji = (m[1] || '').trim();
     if (!emoji) {
       const altM = /alt="([^"]+)"/i.exec(block);
-      emoji = altM ? altM[1].trim() : '⭐';
+      if (altM && altM[1].trim()) {
+        emoji = altM[1].trim();
+      } else if (/icon-telegram-stars/i.test(block)) {
+        emoji = '⭐';
+      } else if (/<tg-emoji/i.test(block)) {
+        emoji = '✨';
+      } else {
+        emoji = '👍';
+      }
     }
     emoji = emoji.replace(/[~*/[\].]/g, '') || '⭐';
-    if (emoji.length > 16) emoji = '⭐';
+    if (emoji.length > 16) emoji = '✨';
     reactionsMap[emoji] = (reactionsMap[emoji] || 0) + cnt;
     total += cnt;
   }
@@ -670,8 +691,9 @@ async function mtProbe(chatId, msgId, isChannel) {
       if (cnt <= 0) continue;
       let emojiKey = '⭐';
       if (rc.reaction && rc.reaction.emoticon) emojiKey = String(rc.reaction.emoticon).trim() || '⭐';
+      else if (rc.reaction && rc.reaction.documentId) emojiKey = '✨';
       emojiKey = emojiKey.replace(/[~*/[\].]/g, '') || '⭐';
-      if (emojiKey.length > 16) emojiKey = '⭐';
+      if (emojiKey.length > 16) emojiKey = '✨';
       reactionsMap[emojiKey] = (reactionsMap[emojiKey] || 0) + cnt;
       reactions += cnt;
     }
@@ -1012,8 +1034,6 @@ async function completeBroadcast(bc, ad, tr, total, msgViews, currentReactions, 
     deliveredCount: total,
     todayViews: msgViews,
     currentCycleDay: Number(bc.currentCycleDay) || 1,
-    reactionCount: currentReactions,
-    reactionsMap: currentReactionsMap,
     publishedAt: pubAt,
     ...(expAt ? { expiresAt: expAt } : {}),
     completedAt: now,
@@ -1197,8 +1217,6 @@ async function processBroadcast(doc, ctx, stats) {
   const adDirty =
     (Number(ad.deliveredCount) || 0) !== total ||
     (Number(ad.todayViews) || 0) !== msgViews ||
-    (Number(ad.reactionCount) || 0) !== currentReactions ||
-    !mapsEqual(ad.reactionsMap, currentReactionsMap) ||
     Number(ad.currentCycleDay || 0) !== curDay ||
     !ad.publishedAt ||
     (expAt && Number(ad.expiresAt || 0) !== expAt) ||
@@ -1221,8 +1239,6 @@ async function processBroadcast(doc, ctx, stats) {
         deliveredCount: total,
         todayViews: msgViews,
         currentCycleDay: curDay,
-        reactionCount: currentReactions,
-        reactionsMap: currentReactionsMap,
         publishedAt: pubAt,
         ...(expAt ? { expiresAt: expAt } : {}),
         ...(nextRep ? { nextRepostAt: nextRep } : {}),
@@ -1237,8 +1253,6 @@ async function processBroadcast(doc, ctx, stats) {
     bc.estReward = earned;
     ad.deliveredCount = total;
     ad.todayViews = msgViews;
-    ad.reactionCount = currentReactions;
-    ad.reactionsMap = currentReactionsMap;
     if (bcDirty) stats.updated++;
   }
 
@@ -1253,6 +1267,21 @@ async function processBroadcast(doc, ctx, stats) {
     if (okRepost) stats.reposted++;
     else stats.failed++;
   }
+}
+
+async function runWithConcurrency(items, limit, workerFn) {
+  let idx = 0;
+  const workers = [];
+  const count = Math.min(Math.max(1, limit), items.length);
+  for (let w = 0; w < count; w++) {
+    workers.push((async () => {
+      while (idx < items.length) {
+        const current = items[idx++];
+        await workerFn(current);
+      }
+    })());
+  }
+  await Promise.all(workers);
 }
 
 async function runTracker() {
@@ -1279,7 +1308,7 @@ async function runTracker() {
     const snap = await fs.collection('broadcast_orders').where('status', '==', 'Broadcasting').get();
     state.activeBroadcasts = snap.size;
     const ctx = makeCtx();
-    for (const doc of snap.docs) {
+    await runWithConcurrency(snap.docs, CFG.TRACK_CONCURRENCY, async (doc) => {
       try {
         await processBroadcast(doc, ctx, stats);
       } catch (e) {
@@ -1287,8 +1316,7 @@ async function runTracker() {
         state.lastError = scrub(e);
         log('ERROR', `Tracker failed for order ${doc.id}:`, e);
       }
-      await sleep(300);
-    }
+    });
     state.lastSyncAt = Date.now();
     if (stats.errors === 0) state.lastError = null;
     state.lastCycleStats = stats;
@@ -1441,41 +1469,37 @@ function isPreviewCrawlerRequest(req) {
   if (req.method !== 'GET') return true;
   const ua = String(req.headers['user-agent'] || '');
   if (!ua) return true;
-  return /TelegramBot|Twitterbot|facebookexternalhit|Facebot|WhatsApp|Slackbot|Discordbot|LinkedInBot|Googlebot|bingbot|Applebot|Preview|Crawler|Spider|curl|wget|python-requests|HeadlessChrome/i.test(ua);
+  return /TelegramBot|Twitterbot|facebookexternalhit|Facebot|WhatsApp|Slackbot|Discordbot|LinkedInBot|Googlebot|bingbot|YandexBot|Applebot|Preview|Crawler|Spider|curl|wget|python-requests|HeadlessChrome/i.test(ua);
 }
 
-async function recordAdClick(adId, source, req) {
-  const adRef = fs.collection('ads').doc(adId);
-  const adSnap = await adRef.get();
-  if (!adSnap.exists) return;
+async function resolveAdDocByIdentifier(identifier) {
+  if (!identifier) return null;
+  const directRef = fs.collection('ads').doc(identifier);
+  const directSnap = await directRef.get();
+  if (directSnap.exists) return directSnap;
+  const qSnap = await fs.collection('ads').where('adCode', '==', identifier).limit(1).get();
+  if (!qSnap.empty) return qSnap.docs[0];
+  return null;
+}
+
+async function recordTotalAdClick(adIdentifier) {
+  const adSnap = await resolveAdDocByIdentifier(adIdentifier);
+  if (!adSnap || !adSnap.exists) return;
   const adData = adSnap.data() || {};
   const st = String(adData.status || '').toUpperCase();
-  if (!['LIVE', 'ACTIVE'].includes(st)) return;
-
-  const ipRaw = String((req.headers['x-forwarded-for'] || '').split(',')[0] || req.ip || '').trim();
-  const ua = String(req.headers['user-agent'] || '').trim();
-  const visitorHash = crypto.createHash('sha256').update(`${ipRaw}|${ua}`).digest('hex').slice(0, 16);
-
-  let isUnique = false;
-  try {
-    const uRef = rtdb.ref(`ad_click_uniques/${adId}/${visitorHash}`);
-    const txRes = await uRef.transaction((cur) => (cur ? undefined : { ts: Date.now(), src: source }));
-    isUnique = Boolean(txRes.committed);
-  } catch (_) {}
+  if (!['LIVE', 'ACTIVE', 'PROCESSING'].includes(st)) return;
 
   const now = Date.now();
   const incPayload = {
     clickCount: FV.increment(1),
     lastClickAt: now,
-    ...(source === 'btn' ? { buttonClicks: FV.increment(1) } : { linkClicks: FV.increment(1) }),
-    ...(isUnique ? { uniqueClickCount: FV.increment(1) } : {}),
   };
 
-  await adRef.update(incPayload);
+  await adSnap.ref.update(incPayload);
 
   try {
     const bcSnap = await fs.collection('broadcast_orders')
-      .where('adId', '==', adId)
+      .where('adId', '==', adSnap.id)
       .where('status', '==', 'Broadcasting')
       .limit(5)
       .get();
@@ -1490,16 +1514,46 @@ async function recordAdClick(adId, source, req) {
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', true);
+app.use(express.json({ limit: '5mb' }));
+
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  if (!state.trackerBaseUrl && req.headers && req.headers.host) {
+    const host = String(req.headers.host).trim();
+    if (host && host.includes('.') && !/^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.0\.0\.0|\[::1\])(:\d+)?$/i.test(host)) {
+      const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+      const detected = `${proto}://${host}`.replace(/\/+$/, '');
+      state.trackerBaseUrl = detected;
+      rtdb.ref('platform_settings/trackerBaseUrl').set(detected).catch(() => {});
+    }
+  }
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
+app.post('/api/prepare-tracked-ad', (req, res) => {
+  const body = req.body || {};
+  const adId = String(body.adId || '').trim();
+  const html = wrapTrackedHtml(String(body.html || ''), adId);
+  const markup = wrapTrackedMarkup(body.markup || null, adId);
+  return res.status(200).json({
+    ok: true,
+    trackerBaseUrl: state.trackerBaseUrl || null,
+    html,
+    markup,
+  });
+});
 
 app.get('/go/:adId', async (req, res) => {
   const adId = String(req.params.adId || '').trim();
-  const source = req.query.s === 'btn' ? 'btn' : 'link';
   let targetUrl = resolveClickTarget(req, null);
 
   if (!targetUrl && adId) {
     try {
-      const snap = await fs.collection('ads').doc(adId).get();
-      if (snap.exists) targetUrl = resolveClickTarget(req, snap.data());
+      const snap = await resolveAdDocByIdentifier(adId);
+      if (snap && snap.exists) targetUrl = resolveClickTarget(req, snap.data());
     } catch (_) {}
   }
 
@@ -1508,7 +1562,10 @@ app.get('/go/:adId', async (req, res) => {
   }
 
   if (adId && !isPreviewCrawlerRequest(req)) {
-    recordAdClick(adId, source, req).catch((e) => log('WARN', `Click record failed for ${adId}:`, e));
+    await Promise.race([
+      recordTotalAdClick(adId).catch((e) => log('WARN', `Click record failed for ${adId}:`, e)),
+      sleep(800),
+    ]);
   }
 
   return res.redirect(302, targetUrl);
@@ -1517,7 +1574,7 @@ app.get('/go/:adId', async (req, res) => {
 app.get(['/', '/health'], (req, res) => {
   res.status(200).json({
     ok: true,
-    mode: 'TRACKER_ONLY',
+    mode: 'HIGH_ENGINE_TRACKER',
     uptimeSeconds: Math.round(process.uptime()),
     activeBroadcasts: state.activeBroadcasts,
     onlinePublishers: state.onlinePublishers,
@@ -1614,7 +1671,7 @@ app.get('/check-api', async (req, res) => {
     message: allOk
       ? 'All systems are live and operating normally.'
       : `Detected ${problems.length} issue(s) requiring attention.`,
-    mode: 'TRACKER_ONLY',
+    mode: 'HIGH_ENGINE_TRACKER',
     autoPublishEnabled: false,
     serverTimeUtc: new Date(now).toISOString(),
     serverTimeDhaka: dhakaTimeStr(now),
@@ -1682,7 +1739,7 @@ const server = app.listen(CFG.PORT, '0.0.0.0', () => log('INFO', `HTTP server li
   W.chanCheck.timer = setInterval(runOnlineChannelMonitor, CFG.CHANNEL_CHECK_INTERVAL_MS);
   setTimeout(runTracker, 10000);
   setTimeout(runOnlineChannelMonitor, 18000);
-  log('INFO', 'Tracker (90s) and online channel monitor (120s) scheduled');
+  log('INFO', 'High-engine tracker (60s) and online channel monitor (120s) scheduled');
 })();
 
 async function shutdown(sig) {
