@@ -1,6 +1,7 @@
 'use strict';
 try { require('dotenv').config(); } catch (_) {}
 
+const crypto = require('crypto');
 const express = require('express');
 const admin = require('firebase-admin');
 
@@ -25,6 +26,7 @@ const state = {
   botToken: '',
   botId: null,
   botUsername: '',
+  trackerBaseUrl: (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, ''),
   ratePer1K: CFG.DEFAULT_RATE_PER_1K,
   ratePerDay: CFG.DEFAULT_RATE_PER_DAY,
   rateDayPlusView: CFG.DEFAULT_RATE_DAY_PLUS_VIEW,
@@ -121,6 +123,13 @@ rtdb.ref('platform_settings/botToken').on('value', (snap) => {
     log('INFO', t ? 'Bot token loaded/updated' : 'Bot token is empty');
   }
 }, (e) => log('ERROR', 'botToken listener failed:', e));
+
+rtdb.ref('platform_settings/trackerBaseUrl').on('value', (snap) => {
+  const v = snap.val();
+  const envUrl = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || '').trim();
+  const u = (typeof v === 'string' && v.trim()) || envUrl;
+  state.trackerBaseUrl = String(u || '').trim().replace(/\/+$/, '');
+}, (e) => log('ERROR', 'trackerBaseUrl listener failed:', e));
 
 rtdb.ref('platform_settings/publisherRatePer1K').on('value', (snap) => {
   const n = Number(snap.val());
@@ -289,6 +298,40 @@ async function tgPin(chatId, messageId) {
   catch (e) {}
 }
 
+function buildTrackedUrl(adId, originalUrl, source) {
+  if (!state.trackerBaseUrl || !adId || !originalUrl) return originalUrl;
+  const clean = String(originalUrl).trim();
+  if (!/^https?:\/\/|^tg:\/\//i.test(clean) || clean.includes('/go/')) return clean;
+  const token = Buffer.from(clean, 'utf8').toString('base64url');
+  return `${state.trackerBaseUrl}/go/${encodeURIComponent(adId)}?s=${source === 'btn' ? 'btn' : 'link'}&t=${token}`;
+}
+
+function wrapTrackedHtml(html, adId) {
+  if (!state.trackerBaseUrl || !adId || !html) return html;
+  return String(html).replace(/<a\s+([^>]*?)href=(["'])([^"']+)\2([^>]*)>/gi, (full, pre, q, url, post) => {
+    const clean = String(url || '').trim();
+    if (!/^https?:\/\/|^tg:\/\//i.test(clean) || clean.includes('/go/')) return full;
+    const tracked = buildTrackedUrl(adId, clean, 'link');
+    return `<a ${pre}href=${q}${tracked}${q}${post}>`;
+  });
+}
+
+function wrapTrackedMarkup(markup, adId) {
+  if (!markup || !state.trackerBaseUrl || !adId || !Array.isArray(markup.inline_keyboard)) return markup;
+  return {
+    inline_keyboard: markup.inline_keyboard.map((row) =>
+      Array.isArray(row)
+        ? row.map((btn) => {
+            if (btn && btn.url && /^https?:\/\/|^tg:\/\//i.test(String(btn.url)) && !String(btn.url).includes('/go/')) {
+              return { ...btn, url: buildTrackedUrl(adId, String(btn.url), 'btn') };
+            }
+            return btn;
+          })
+        : row
+    ),
+  };
+}
+
 function truncateHtml(html, max) {
   html = String(html || '');
   if (html.length <= max) return html;
@@ -345,8 +388,10 @@ function buildReplyMarkup(ad) {
 }
 
 async function sendAd(chatId, ad) {
-  const markup = buildReplyMarkup(ad);
-  const html = buildHtmlBody(ad) || esc(ad.title || 'Advertisement');
+  const rawMarkup = buildReplyMarkup(ad);
+  const markup = wrapTrackedMarkup(rawMarkup, ad.id);
+  const rawHtml = buildHtmlBody(ad) || esc(ad.title || 'Advertisement');
+  const html = wrapTrackedHtml(rawHtml, ad.id);
   const banner = String(ad.bannerUrl || '').trim();
   const withFallback = async (method, base, field, text) => {
     try { return await tgCall(method, { ...base, [field]: text, parse_mode: 'HTML' }); }
@@ -392,7 +437,7 @@ async function sendAd(chatId, ad) {
       log('WARN', `Banner rejected by Telegram, falling back to text: ${scrub(e)}`);
     }
   }
-  const m = await withFallback('sendMessage', { chat_id: chatId, ...(markup ? { reply_markup: markup } : {}) }, 'text', truncateHtml(html, 4000));
+  const m = await withFallback('sendMessage', { chat_id: chatId, disable_web_page_preview: true, ...(markup ? { reply_markup: markup } : {}) }, 'text', truncateHtml(html, 4000));
   return m.message_id;
 }
 
@@ -494,6 +539,69 @@ function parseCount(str) {
   return Math.round(n);
 }
 
+function extractEmbedReactions(html) {
+  const reactionsMap = {};
+  let total = 0;
+  const needle = 'class="tgme_reaction';
+  let pos = 0;
+  while (true) {
+    const clsIdx = html.indexOf(needle, pos);
+    if (clsIdx === -1) break;
+    const openStart = html.lastIndexOf('<span', clsIdx);
+    if (openStart === -1) { pos = clsIdx + needle.length; continue; }
+    let depth = 0;
+    let i = openStart;
+    let closeEnd = -1;
+    while (i < html.length) {
+      if (html.startsWith('<span', i) && (html[i + 5] === ' ' || html[i + 5] === '>')) {
+        depth++;
+        const gt = html.indexOf('>', i);
+        if (gt === -1) break;
+        i = gt + 1;
+      } else if (html.startsWith('</span>', i)) {
+        depth--;
+        i += 7;
+        if (depth <= 0) {
+          closeEnd = i;
+          break;
+        }
+      } else {
+        i++;
+      }
+    }
+    if (closeEnd === -1) { pos = clsIdx + needle.length; continue; }
+    const block = html.slice(openStart, closeEnd);
+    pos = closeEnd;
+    const plain = stripHtml(block).replace(/\s+/g, ' ').trim();
+    const m = /^(.*?)([\d.,]+\s*[KkMm]?)$/.exec(plain);
+    if (!m) continue;
+    const cnt = parseCount(m[2]);
+    if (cnt === null || cnt <= 0) continue;
+    let emoji = (m[1] || '').trim();
+    if (!emoji) {
+      const altM = /alt="([^"]+)"/i.exec(block);
+      emoji = altM ? altM[1].trim() : '⭐';
+    }
+    emoji = emoji.replace(/[~*/[\].]/g, '') || '⭐';
+    if (emoji.length > 16) emoji = '⭐';
+    reactionsMap[emoji] = (reactionsMap[emoji] || 0) + cnt;
+    total += cnt;
+  }
+  return { total, map: reactionsMap };
+}
+
+function mapsEqual(a, b) {
+  const o1 = a && typeof a === 'object' ? a : {};
+  const o2 = b && typeof b === 'object' ? b : {};
+  const k1 = Object.keys(o1);
+  const k2 = Object.keys(o2);
+  if (k1.length !== k2.length) return false;
+  for (const k of k1) {
+    if (Number(o1[k]) !== Number(o2[k])) return false;
+  }
+  return true;
+}
+
 async function fetchEmbed(username, msgId) {
   const url = `https://t.me/${encodeURIComponent(username)}/${msgId}?embed=1`;
   const ctl = new AbortController();
@@ -503,9 +611,15 @@ async function fetchEmbed(username, msgId) {
     if (!res.ok) return { status: 'unknown' };
     const html = await res.text();
     if (/class="[^"]*tgme_widget_message_error|Post not found/i.test(html)) return { status: 'deleted' };
+    const rx = extractEmbedReactions(html);
     const m = /class="tgme_widget_message_views">([^<]*)</i.exec(html);
-    if (m) { const v = parseCount(m[1]); if (v !== null) return { status: 'ok', views: v }; }
-    if (/tgme_widget_message_text|tgme_widget_message_photo|tgme_widget_message_bubble|tgme_widget_message_footer/.test(html)) return { status: 'ok', views: 0 };
+    if (m) {
+      const v = parseCount(m[1]);
+      if (v !== null) return { status: 'ok', views: v, reactions: rx.total, reactionsMap: rx.map };
+    }
+    if (/tgme_widget_message_text|tgme_widget_message_photo|tgme_widget_message_bubble|tgme_widget_message_footer/.test(html)) {
+      return { status: 'ok', views: 0, reactions: rx.total, reactionsMap: rx.map };
+    }
     return { status: 'unknown' };
   } catch (_) { return { status: 'unknown' }; }
   finally { clearTimeout(timer); }
@@ -538,7 +652,7 @@ async function mtProbe(chatId, msgId, isChannel) {
   try { msgs = await mt.client.getMessages(key, { ids: [msgId] }); }
   catch (e) { await mt.client.getDialogs({ limit: 500 }).catch(() => {}); msgs = await mt.client.getMessages(key, { ids: [msgId] }); }
   const m = msgs && msgs[0];
-  if (!m || m instanceof Api.MessageEmpty) return { exists: false, views: isChannel ? 0 : null };
+  if (!m || m instanceof Api.MessageEmpty) return { exists: false, views: isChannel ? 0 : null, reactions: 0, reactionsMap: {} };
   let views = typeof m.views === 'number' ? m.views : null;
   if (isChannel) {
     try {
@@ -548,18 +662,32 @@ async function mtProbe(chatId, msgId, isChannel) {
       if (typeof v === 'number') views = v;
     } catch (_) {}
   }
-  return { exists: true, views };
+  let reactions = 0;
+  const reactionsMap = {};
+  if (m.reactions && Array.isArray(m.reactions.results)) {
+    for (const rc of m.reactions.results) {
+      const cnt = Number(rc && rc.count) || 0;
+      if (cnt <= 0) continue;
+      let emojiKey = '⭐';
+      if (rc.reaction && rc.reaction.emoticon) emojiKey = String(rc.reaction.emoticon).trim() || '⭐';
+      emojiKey = emojiKey.replace(/[~*/[\].]/g, '') || '⭐';
+      if (emojiKey.length > 16) emojiKey = '⭐';
+      reactionsMap[emojiKey] = (reactionsMap[emojiKey] || 0) + cnt;
+      reactions += cnt;
+    }
+  }
+  return { exists: true, views, reactions, reactionsMap };
 }
 
 async function forwardProbe(chatId, msgId) {
-  if (!CFG.LOG_CHAT_ID) return { exists: null, views: null };
+  if (!CFG.LOG_CHAT_ID) return { exists: null, views: null, reactions: null, reactionsMap: null };
   try {
     const fwd = await tgCall('forwardMessage', { chat_id: CFG.LOG_CHAT_ID, from_chat_id: chatId, message_id: msgId, disable_notification: true });
     if (fwd && fwd.message_id) await tgDelete(CFG.LOG_CHAT_ID, fwd.message_id);
-    return { exists: true, views: null };
+    return { exists: true, views: null, reactions: null, reactionsMap: null };
   } catch (e) {
-    if (/message to forward not found|MESSAGE_ID_INVALID/i.test(e.message)) return { exists: false, views: null };
-    return { exists: null, views: null };
+    if (/message to forward not found|MESSAGE_ID_INVALID/i.test(e.message)) return { exists: false, views: null, reactions: null, reactionsMap: null };
+    return { exists: null, views: null, reactions: null, reactionsMap: null };
   }
 }
 
@@ -568,13 +696,13 @@ async function probeOnce(bc, ch) {
   const user = pubUsername(ch);
   if (isChannel && user) {
     const r = await fetchEmbed(user, bc.telegramMessageId);
-    if (r.status === 'deleted') return { exists: false, views: null };
-    if (r.status === 'ok') return { exists: true, views: r.views };
-    return { exists: null, views: null };
+    if (r.status === 'deleted') return { exists: false, views: null, reactions: null, reactionsMap: null };
+    if (r.status === 'ok') return { exists: true, views: r.views, reactions: r.reactions, reactionsMap: r.reactionsMap };
+    return { exists: null, views: null, reactions: null, reactionsMap: null };
   }
   if (state.mtActive) {
     try { return await mtProbe(bc.chatId, bc.telegramMessageId, isChannel); }
-    catch (e) { log('WARN', `MTProto probe failed for ${bc.id}:`, e); return { exists: null, views: null }; }
+    catch (e) { log('WARN', `MTProto probe failed for ${bc.id}:`, e); return { exists: null, views: null, reactions: null, reactionsMap: null }; }
   }
   return forwardProbe(bc.chatId, bc.telegramMessageId);
 }
@@ -719,6 +847,7 @@ async function failBroadcast(bc, ad, total, now, customReason, skipAdTouch = fal
     deliveredViews: total,
     estReward: 0,
     rewardCredited: false,
+    lastTrackedAt: now,
   });
   if (!claimed) return false;
 
@@ -744,16 +873,18 @@ async function failBroadcast(bc, ad, total, now, customReason, skipAdTouch = fal
   const adRef = fs.collection('ads').doc(ad.id);
 
   if (ratio < 0.2 && (ad.retryCount || 0) < 1) {
-    const ok = await claimTransition(adRef, 'ACTIVE', {
+    const ok = await claimTransition(adRef, ['ACTIVE', 'LIVE'], {
       status: 'PROCESSING',
       retryCount: 1,
       deliveredCount: 0,
+      todayViews: 0,
       failReason: reason,
       assignedPublisherId: FV.delete(),
       assignedPublisherName: FV.delete(),
       assignedChannelId: FV.delete(),
       telegramMessageId: FV.delete(),
       publishedAt: FV.delete(),
+      expiresAt: FV.delete(),
     });
     if (ok) {
       await notify(
@@ -766,11 +897,12 @@ async function failBroadcast(bc, ad, total, now, customReason, skipAdTouch = fal
     return true;
   }
 
-  const ok = await claimTransition(adRef, 'ACTIVE', {
+  const ok = await claimTransition(adRef, ['ACTIVE', 'LIVE'], {
     status: 'FAILED',
     deliveredCount: total,
     failReason: reason,
     failedAt: now,
+    lastTrackedAt: now,
   });
   if (!ok) return true;
 
@@ -818,7 +950,7 @@ async function failBroadcast(bc, ad, total, now, customReason, skipAdTouch = fal
   return true;
 }
 
-async function completeBroadcast(bc, ad, tr, total, now, alreadyDeleted) {
+async function completeBroadcast(bc, ad, tr, total, msgViews, currentReactions, currentReactionsMap, now, alreadyDeleted) {
   const pubId = bc.publisherId;
   if (!pubId || !ad) { log('ERROR', `Order ${bc.id} missing publisherId or ad, cannot complete`); return; }
 
@@ -859,6 +991,9 @@ async function completeBroadcast(bc, ad, tr, total, now, alreadyDeleted) {
     }
   }
 
+  const pubAt = Number(ad.publishedAt) || Number(bc.timestamp) || now;
+  const expAt = tr.hasDaysLimit && tr.days > 0 ? pubAt + tr.days * DAY_MS : null;
+
   const b = fs.batch();
   b.update(fs.collection('broadcast_orders').doc(bc.id), {
     status: 'Completed',
@@ -866,12 +1001,23 @@ async function completeBroadcast(bc, ad, tr, total, now, alreadyDeleted) {
     creditedAt: now,
     completedAt: now,
     deliveredViews: total,
+    todayViews: msgViews,
+    reactionCount: currentReactions,
+    reactionsMap: currentReactionsMap,
     estReward: finalReward,
+    lastTrackedAt: now,
   });
   b.update(fs.collection('ads').doc(ad.id), {
     status: 'COMPLETED',
     deliveredCount: total,
+    todayViews: msgViews,
+    currentCycleDay: Number(bc.currentCycleDay) || 1,
+    reactionCount: currentReactions,
+    reactionsMap: currentReactionsMap,
+    publishedAt: pubAt,
+    ...(expAt ? { expiresAt: expAt } : {}),
     completedAt: now,
+    lastTrackedAt: now,
   });
   if (bc.channelId) {
     const chRef = fs.collection('channels').doc(bc.channelId);
@@ -883,7 +1029,7 @@ async function completeBroadcast(bc, ad, tr, total, now, alreadyDeleted) {
     }
   }
   await b.commit();
-  log('INFO', `Completed order ${bc.id} (${bc.adCode}) views=${total} reward=${finalReward}`);
+  log('INFO', `Completed order ${bc.id} (${bc.adCode}) views=${total} reactions=${currentReactions} reward=${finalReward}`);
 
   try {
     const chSnap = bc.channelId ? await fs.collection('channels').doc(bc.channelId).get() : null;
@@ -932,14 +1078,28 @@ async function repostCycle(bc, ad, ch, tr, msgViews, now, total) {
   }
 
   try {
-    await bcRef.update({ telegramMessageId: newMsgId, currentCycleDay: nextDay, cycleViewsOffset: newOffset, lastRepostAt: now, nextRepostAt: now + DAY_MS });
+    await bcRef.update({
+      telegramMessageId: newMsgId,
+      currentCycleDay: nextDay,
+      cycleViewsOffset: newOffset,
+      todayViews: 0,
+      lastRepostAt: now,
+      nextRepostAt: now + DAY_MS,
+      lastTrackedAt: now,
+    });
   } catch (e) {
     await tgDelete(bc.chatId, newMsgId);
     throw e;
   }
   await tgDelete(bc.chatId, bc.telegramMessageId);
   if (shouldPin(ch, bc.modeUsed)) await tgPin(bc.chatId, newMsgId);
-  await fs.collection('ads').doc(ad.id).update({ telegramMessageId: newMsgId }).catch(() => {});
+  await fs.collection('ads').doc(ad.id).update({
+    telegramMessageId: newMsgId,
+    currentCycleDay: nextDay,
+    nextRepostAt: now + DAY_MS,
+    todayViews: 0,
+    lastTrackedAt: now,
+  }).catch(() => {});
   await notify(
     bc.publisherId,
     'Ad Reposted',
@@ -994,9 +1154,17 @@ async function processBroadcast(doc, ctx, stats) {
   if (probe.exists !== false && typeof probe.views === 'number') msgViews = Math.max(prevMsgViews, probe.views);
   const total = offset + msgViews;
 
+  const prevReactions = Number(bc.reactionCount) || 0;
+  let currentReactions = prevReactions;
+  let currentReactionsMap = (bc.reactionsMap && typeof bc.reactionsMap === 'object') ? bc.reactionsMap : {};
+  if (probe.exists !== false && typeof probe.reactions === 'number') {
+    currentReactions = probe.reactions;
+    currentReactionsMap = (probe.reactionsMap && typeof probe.reactionsMap === 'object') ? probe.reactionsMap : {};
+  }
+
   if (probe.exists === false) {
     if (isComplete(bc, tr, total, now)) {
-      await completeBroadcast(bc, ad, tr, total, now, true);
+      await completeBroadcast(bc, ad, tr, total, msgViews, currentReactions, currentReactionsMap, now, true);
       stats.completed++;
       return;
     }
@@ -1013,29 +1181,74 @@ async function processBroadcast(doc, ctx, stats) {
 
   const earned = computeAuthoritativeEarned(bc, ad, tr, total, now, false);
   const targetViews = targetViewsOf(tr);
-  if ((Number(bc.deliveredViews) || 0) !== total || r2(bc.estReward) !== earned || Number(bc.targetViews || 0) !== targetViews) {
+  const pubAt = Number(ad.publishedAt) || Number(bc.timestamp) || now;
+  const expAt = tr.hasDaysLimit && tr.days > 0 ? pubAt + tr.days * DAY_MS : null;
+  const curDay = Number(bc.currentCycleDay) || 1;
+  const nextRep = tr.hasDaysLimit ? nextRepostOf(bc, tr) : null;
+
+  const bcDirty =
+    (Number(bc.deliveredViews) || 0) !== total ||
+    (Number(bc.todayViews) || 0) !== msgViews ||
+    (Number(bc.reactionCount) || 0) !== currentReactions ||
+    !mapsEqual(bc.reactionsMap, currentReactionsMap) ||
+    r2(bc.estReward) !== earned ||
+    Number(bc.targetViews || 0) !== targetViews;
+
+  const adDirty =
+    (Number(ad.deliveredCount) || 0) !== total ||
+    (Number(ad.todayViews) || 0) !== msgViews ||
+    (Number(ad.reactionCount) || 0) !== currentReactions ||
+    !mapsEqual(ad.reactionsMap, currentReactionsMap) ||
+    Number(ad.currentCycleDay || 0) !== curDay ||
+    !ad.publishedAt ||
+    (expAt && Number(ad.expiresAt || 0) !== expAt) ||
+    (now - Number(ad.lastTrackedAt || 0)) >= 60000;
+
+  if (bcDirty || adDirty) {
     const b = fs.batch();
     b.update(fs.collection('broadcast_orders').doc(bc.id), {
       deliveredViews: total,
+      todayViews: msgViews,
+      reactionCount: currentReactions,
+      reactionsMap: currentReactionsMap,
       estReward: earned,
       targetViews,
       tracking: tr,
+      lastTrackedAt: now,
     });
-    if ((Number(ad.deliveredCount) || 0) !== total) b.update(fs.collection('ads').doc(ad.id), { deliveredCount: total });
+    if (adDirty) {
+      b.update(fs.collection('ads').doc(ad.id), {
+        deliveredCount: total,
+        todayViews: msgViews,
+        currentCycleDay: curDay,
+        reactionCount: currentReactions,
+        reactionsMap: currentReactionsMap,
+        publishedAt: pubAt,
+        ...(expAt ? { expiresAt: expAt } : {}),
+        ...(nextRep ? { nextRepostAt: nextRep } : {}),
+        lastTrackedAt: now,
+      });
+    }
     await b.commit();
     bc.deliveredViews = total;
+    bc.todayViews = msgViews;
+    bc.reactionCount = currentReactions;
+    bc.reactionsMap = currentReactionsMap;
     bc.estReward = earned;
     ad.deliveredCount = total;
-    stats.updated++;
+    ad.todayViews = msgViews;
+    ad.reactionCount = currentReactions;
+    ad.reactionsMap = currentReactionsMap;
+    if (bcDirty) stats.updated++;
   }
 
   if (isComplete(bc, tr, total, now)) {
-    await completeBroadcast(bc, ad, tr, total, now, false);
+    await completeBroadcast(bc, ad, tr, total, msgViews, currentReactions, currentReactionsMap, now, false);
     stats.completed++;
     return;
   }
 
-  if (tr.hasDaysLimit && (Number(bc.currentCycleDay) || 1) < tr.days && now >= nextRepostOf(bc, tr)) {
+  if (tr.hasDaysLimit && curDay < tr.days && now >= nextRep) {
     const okRepost = await repostCycle(bc, ad, ch, tr, msgViews, now, total);
     if (okRepost) stats.reposted++;
     else stats.failed++;
@@ -1207,8 +1420,99 @@ async function runOnlineChannelMonitor() {
   }
 }
 
+function resolveClickTarget(req, adData) {
+  let target = '';
+  const tParam = String(req.query.t || '').trim();
+  const uParam = String(req.query.u || '').trim();
+  if (tParam) {
+    try { target = Buffer.from(tParam, 'base64url').toString('utf8').trim(); } catch (_) {}
+  }
+  if (!target && uParam) {
+    try { target = decodeURIComponent(uParam).trim(); } catch (_) { target = uParam; }
+  }
+  if (!target && adData) {
+    target = String((adData.button && adData.button.url) || adData.link || '').trim();
+  }
+  if (!/^https?:\/\/|^tg:\/\//i.test(target)) return '';
+  return target;
+}
+
+function isPreviewCrawlerRequest(req) {
+  if (req.method !== 'GET') return true;
+  const ua = String(req.headers['user-agent'] || '');
+  if (!ua) return true;
+  return /TelegramBot|Twitterbot|facebookexternalhit|Facebot|WhatsApp|Slackbot|Discordbot|LinkedInBot|Googlebot|bingbot|Applebot|Preview|Crawler|Spider|curl|wget|python-requests|HeadlessChrome/i.test(ua);
+}
+
+async function recordAdClick(adId, source, req) {
+  const adRef = fs.collection('ads').doc(adId);
+  const adSnap = await adRef.get();
+  if (!adSnap.exists) return;
+  const adData = adSnap.data() || {};
+  const st = String(adData.status || '').toUpperCase();
+  if (!['LIVE', 'ACTIVE'].includes(st)) return;
+
+  const ipRaw = String((req.headers['x-forwarded-for'] || '').split(',')[0] || req.ip || '').trim();
+  const ua = String(req.headers['user-agent'] || '').trim();
+  const visitorHash = crypto.createHash('sha256').update(`${ipRaw}|${ua}`).digest('hex').slice(0, 16);
+
+  let isUnique = false;
+  try {
+    const uRef = rtdb.ref(`ad_click_uniques/${adId}/${visitorHash}`);
+    const txRes = await uRef.transaction((cur) => (cur ? undefined : { ts: Date.now(), src: source }));
+    isUnique = Boolean(txRes.committed);
+  } catch (_) {}
+
+  const now = Date.now();
+  const incPayload = {
+    clickCount: FV.increment(1),
+    lastClickAt: now,
+    ...(source === 'btn' ? { buttonClicks: FV.increment(1) } : { linkClicks: FV.increment(1) }),
+    ...(isUnique ? { uniqueClickCount: FV.increment(1) } : {}),
+  };
+
+  await adRef.update(incPayload);
+
+  try {
+    const bcSnap = await fs.collection('broadcast_orders')
+      .where('adId', '==', adId)
+      .where('status', '==', 'Broadcasting')
+      .limit(5)
+      .get();
+    if (!bcSnap.empty) {
+      const b = fs.batch();
+      bcSnap.forEach((d) => b.update(d.ref, incPayload));
+      await b.commit();
+    }
+  } catch (_) {}
+}
+
 const app = express();
 app.disable('x-powered-by');
+app.set('trust proxy', true);
+
+app.get('/go/:adId', async (req, res) => {
+  const adId = String(req.params.adId || '').trim();
+  const source = req.query.s === 'btn' ? 'btn' : 'link';
+  let targetUrl = resolveClickTarget(req, null);
+
+  if (!targetUrl && adId) {
+    try {
+      const snap = await fs.collection('ads').doc(adId).get();
+      if (snap.exists) targetUrl = resolveClickTarget(req, snap.data());
+    } catch (_) {}
+  }
+
+  if (!targetUrl) {
+    return res.status(404).send('Link not found');
+  }
+
+  if (adId && !isPreviewCrawlerRequest(req)) {
+    recordAdClick(adId, source, req).catch((e) => log('WARN', `Click record failed for ${adId}:`, e));
+  }
+
+  return res.redirect(302, targetUrl);
+});
 
 app.get(['/', '/health'], (req, res) => {
   res.status(200).json({
@@ -1218,6 +1522,7 @@ app.get(['/', '/health'], (req, res) => {
     activeBroadcasts: state.activeBroadcasts,
     onlinePublishers: state.onlinePublishers,
     botTokenLoaded: !!state.botToken,
+    trackerBaseUrl: state.trackerBaseUrl || null,
     mtprotoActive: state.mtActive,
     lastSyncAt: state.lastSyncAt ? new Date(state.lastSyncAt).toISOString() : null,
   });
@@ -1361,6 +1666,8 @@ app.get('/check-api', async (req, res) => {
         ratePerDayBDT: state.ratePerDay,
         rateDayPlusViewBDT: state.rateDayPlusView,
         logChatConfigured: !!CFG.LOG_CHAT_ID,
+        trackerBaseUrlConfigured: !!state.trackerBaseUrl,
+        trackerBaseUrl: state.trackerBaseUrl || null,
       },
     },
     problems,
