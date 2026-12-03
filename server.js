@@ -12,6 +12,11 @@ const CFG = {
   CHANNEL_CHECK_INTERVAL_MS: 120 * 1000,
   ONLINE_WINDOW_MS: 3 * 60 * 1000,
   TRACK_CONCURRENCY: 3,
+  VIEWS_ONLY_CHANNEL_HOLD_MS: 72 * 3600000,
+  VIEWS_ONLY_STAGNANT_MS: 36 * 3600000,
+  VIEWS_ONLY_GLOBAL_MAX_MS: 7 * DAY_MS,
+  DAILY_VIEWS_GRACE_MS: 24 * 3600000,
+  MAX_ROLLOVERS: 3,
   TZ: 'Asia/Dhaka',
   BDT_RATE: 130,
   DEFAULT_RATE_PER_1K: 20,
@@ -42,6 +47,8 @@ const state = {
     checked: 0,
     updated: 0,
     completed: 0,
+    rollovers: 0,
+    partialRefunds: 0,
     failed: 0,
     botLostDetected: 0,
     securityBlocked: 0,
@@ -490,8 +497,12 @@ function nextRepostOf(bc, tr) {
   return Number(bc.nextRepostAt) || ((Number(bc.lastRepostAt) || Number(bc.timestamp) || Date.now()) + DAY_MS);
 }
 
-function computeAuthoritativeEarned(bc, ad, tr, total, now, finalized) {
+function computeSliceReward(bc, ad, tr, bcViews, now, finalized) {
   let earned = 0;
+  const deliveredBase = Math.max(0, Number(ad && ad.deliveredBase) || 0);
+  const target = targetViewsOf(tr);
+  const remainingTarget = target > 0 ? Math.max(0, target - deliveredBase) : 0;
+
   if (tr.mode === 'days_only') {
     const fullReward = r2(Math.max(1, tr.days) * state.ratePerDay);
     if (finalized) {
@@ -503,9 +514,9 @@ function computeAuthoritativeEarned(bc, ad, tr, total, now, finalized) {
     }
   } else if (tr.mode === 'daily_views' || tr.mode === 'duration_total_views') {
     const fullReward = r2(Math.max(1, tr.days) * state.rateDayPlusView);
-    const target = targetViewsOf(tr);
     if (target > 0) {
-      const ratio = Math.min(1, Math.max(0, total / target));
+      const eff = Math.min(bcViews, remainingTarget);
+      const ratio = Math.min(1, Math.max(0, eff / target));
       earned = r2(ratio * fullReward);
     } else {
       const startTs = Number(bc.timestamp) || now;
@@ -513,8 +524,7 @@ function computeAuthoritativeEarned(bc, ad, tr, total, now, finalized) {
       earned = r2(ratio * fullReward);
     }
   } else {
-    const target = targetViewsOf(tr);
-    const eff = target > 0 ? Math.min(total, target) : total;
+    const eff = remainingTarget > 0 ? Math.min(bcViews, remainingTarget) : bcViews;
     earned = r2((eff / 1000) * state.ratePer1K);
   }
 
@@ -526,18 +536,9 @@ function computeAuthoritativeEarned(bc, ad, tr, total, now, finalized) {
   return Math.max(0, earned);
 }
 
-function isComplete(bc, tr, total, now) {
-  const daysDone = tr.hasDaysLimit && tr.days > 0 && (Number(bc.currentCycleDay) || 1) >= tr.days && now >= nextRepostOf(bc, tr);
+function progressRatio(bc, tr, campaignTotal, now) {
   const target = targetViewsOf(tr);
-  const viewsDone = target > 0 && total >= target;
-  if (tr.mode === 'views_only') return viewsDone;
-  if (tr.mode === 'days_only') return daysDone;
-  return daysDone || (tr.totalViews > 0 && total >= tr.totalViews);
-}
-
-function progressRatio(bc, tr, total, now) {
-  const target = targetViewsOf(tr);
-  if (target > 0) return total / target;
+  if (target > 0) return campaignTotal / target;
   if (tr.hasDaysLimit && tr.days > 0) return Math.max(0, (now - (Number(bc.timestamp) || now)) / (tr.days * DAY_MS));
   return 0;
 }
@@ -858,7 +859,125 @@ function verifyBroadcastIntegrity(bc, ad, chDoc) {
   return { ok: true };
 }
 
-async function failBroadcast(bc, ad, total, now, customReason, skipAdTouch = false) {
+async function settleBroadcastPayoutOnly(bc, ad, tr, bcViews, msgViews, currentReactions, currentReactionsMap, now, alreadyDeleted) {
+  const pubId = bc.publisherId;
+  if (!pubId || !ad) return 0;
+
+  const reward = computeSliceReward(bc, ad, tr, bcViews, now, true);
+  let finalReward = 0;
+  let ours = false;
+
+  if (reward > 0) {
+    const bcLockRef = rtdb.ref(`bc_reward_locks/${bc.id}`);
+    const bcLockTr = await bcLockRef.transaction((cur) => (cur ? undefined : { orderId: bc.id, adId: ad.id, publisherId: pubId, amount: reward, timestamp: now }));
+
+    if (bcLockTr.committed) {
+      const markerRef = rtdb.ref(`publishers/${pubId}/credited_broadcasts/${bc.id}`);
+      const tr1 = await markerRef.transaction((cur) => (cur ? undefined : { credited: true, amount: reward, timestamp: now, by: 'cloud-worker' }));
+      const marker = tr1.snapshot.val() || {};
+      if (tr1.committed) {
+        try {
+          await creditPublisherWallet(pubId, reward);
+          ours = true;
+          finalReward = reward;
+        } catch (e) {
+          await markerRef.remove().catch(() => {});
+          await bcLockRef.remove().catch(() => {});
+          throw e;
+        }
+      } else {
+        finalReward = Number(marker.amount) || 0;
+        ours = marker.by === 'cloud-worker';
+      }
+    } else {
+      const existingLock = bcLockTr.snapshot.val() || {};
+      finalReward = Number(existingLock.amount) || 0;
+    }
+  }
+
+  await fs.collection('broadcast_orders').doc(bc.id).update({
+    status: 'Completed',
+    rewardCredited: true,
+    creditedAt: now,
+    completedAt: now,
+    deliveredViews: bcViews,
+    todayViews: msgViews,
+    reactionCount: currentReactions,
+    reactionsMap: currentReactionsMap,
+    estReward: finalReward,
+    lastTrackedAt: now,
+  });
+
+  if (bc.channelId) {
+    const chRef = fs.collection('channels').doc(bc.channelId);
+    if ((await chRef.get()).exists) {
+      await chRef.update({
+        viewsCount: FV.increment(bcViews),
+        ...(ours ? { totalEarnings: FV.increment(finalReward) } : {}),
+      });
+    }
+  }
+
+  try {
+    const chSnap = bc.channelId ? await fs.collection('channels').doc(bc.channelId).get() : null;
+    const chData = chSnap && chSnap.exists ? chSnap.data() : null;
+    if (alreadyDeleted) {
+      await fs.collection('broadcast_orders').doc(bc.id).update({ postDeleted: true, deletedAt: now });
+    } else if (chData && chData.autoDelete === true && !bc.postDeleted) {
+      const d = await tgDelete(bc.chatId, bc.telegramMessageId);
+      if (d.ok) await fs.collection('broadcast_orders').doc(bc.id).update({ postDeleted: true, deletedAt: Date.now() });
+    }
+  } catch (e) { log('WARN', `Auto-delete step failed for ${bc.id}:`, e); }
+
+  return finalReward;
+}
+
+async function rolloverBroadcastToQueue(bc, ad, tr, bcViews, msgViews, currentReactions, currentReactionsMap, now, reasonLabel) {
+  const pubId = bc.publisherId;
+  const campaignTotal = Math.max(0, Number(ad.deliveredBase || 0)) + bcViews;
+  const target = targetViewsOf(tr);
+  const remaining = Math.max(0, target - campaignTotal);
+  const globalStart = Number(ad.firstPublishedAt || ad.publishedAt || bc.timestamp || now);
+
+  const finalReward = await settleBroadcastPayoutOnly(bc, ad, tr, bcViews, msgViews, currentReactions, currentReactionsMap, now, false);
+
+  await fs.collection('ads').doc(ad.id).update({
+    status: 'PROCESSING',
+    deliveredBase: campaignTotal,
+    deliveredCount: campaignTotal,
+    remainingViews: remaining,
+    rolloverCount: Number(ad.rolloverCount || 0) + 1,
+    triedChannels: FV.arrayUnion(String(bc.chatId)),
+    firstPublishedAt: globalStart,
+    lastTrackedAt: now,
+    assignedPublisherId: FV.delete(),
+    assignedPublisherName: FV.delete(),
+    assignedChannelId: FV.delete(),
+    telegramMessageId: FV.delete(),
+    publishedAt: FV.delete(),
+    expiresAt: FV.delete(),
+    nextRepostAt: FV.delete(),
+  });
+
+  if (finalReward > 0) {
+    await notify(
+      pubId,
+      'Partial Campaign Settled',
+      `৳${finalReward.toFixed(2)} credited for ${bcViews.toLocaleString('en-US')} views delivered on "${bc.title || bc.adCode}". Remaining views reassigned.`,
+      bc.adId
+    );
+  }
+  await notify(
+    ad.userId,
+    'Campaign Rollover Active',
+    `Your campaign "${ad.title || ad.adCode}" delivered ${campaignTotal.toLocaleString('en-US')} views and is queued for another channel to complete the remaining ${remaining.toLocaleString('en-US')} views (${reasonLabel}).`,
+    ad.id
+  );
+  await logActivity('Campaign Rollover', `${bc.title || bc.adCode} reassigned with ${remaining.toLocaleString('en-US')} views remaining`, 'refresh', '#0ea5e9');
+  log('INFO', `Rolled over ad=${ad.id} bc=${bc.id} deliveredBase=${campaignTotal} remaining=${remaining}`);
+}
+
+async function failBroadcast(bc, ad, bcViews, now, customReason, skipAdTouch = false) {
   const reason = customReason || 'The sponsored post was deleted early by the publisher before campaign completion.';
   const bcRef = fs.collection('broadcast_orders').doc(bc.id);
   const claimed = await claimTransition(bcRef, 'Broadcasting', {
@@ -866,7 +985,7 @@ async function failBroadcast(bc, ad, total, now, customReason, skipAdTouch = fal
     failReason: reason,
     postDeleted: true,
     deletedAt: now,
-    deliveredViews: total,
+    deliveredViews: bcViews,
     estReward: 0,
     rewardCredited: false,
     lastTrackedAt: now,
@@ -891,14 +1010,15 @@ async function failBroadcast(bc, ad, total, now, customReason, skipAdTouch = fal
   if (ad.assignedPublisherId && ad.assignedPublisherId !== bc.publisherId) return true;
 
   const tr = normTracking(ad);
-  const ratio = progressRatio(bc, tr, total, now);
+  const campaignTotal = Math.max(0, Number(ad.deliveredBase || 0)) + bcViews;
+  const ratio = progressRatio(bc, tr, campaignTotal, now);
   const adRef = fs.collection('ads').doc(ad.id);
 
   if (ratio < 0.2 && (ad.retryCount || 0) < 1) {
     const ok = await claimTransition(adRef, ['ACTIVE', 'LIVE'], {
       status: 'PROCESSING',
       retryCount: 1,
-      deliveredCount: 0,
+      deliveredCount: Number(ad.deliveredBase || 0),
       todayViews: 0,
       failReason: reason,
       assignedPublisherId: FV.delete(),
@@ -921,7 +1041,7 @@ async function failBroadcast(bc, ad, total, now, customReason, skipAdTouch = fal
 
   const ok = await claimTransition(adRef, ['ACTIVE', 'LIVE'], {
     status: 'FAILED',
-    deliveredCount: total,
+    deliveredCount: campaignTotal,
     failReason: reason,
     failedAt: now,
     lastTrackedAt: now,
@@ -972,117 +1092,103 @@ async function failBroadcast(bc, ad, total, now, customReason, skipAdTouch = fal
   return true;
 }
 
-async function completeBroadcast(bc, ad, tr, total, msgViews, currentReactions, currentReactionsMap, now, alreadyDeleted) {
+async function completeBroadcast(bc, ad, tr, bcViews, msgViews, currentReactions, currentReactionsMap, now, alreadyDeleted, forcePartialRefund = false) {
   const pubId = bc.publisherId;
-  if (!pubId || !ad) { log('ERROR', `Order ${bc.id} missing publisherId or ad, cannot complete`); return; }
+  if (!pubId || !ad) { log('ERROR', `Order ${bc.id} missing publisherId or ad, cannot complete`); return { partialRefunded: false }; }
 
-  const reward = computeAuthoritativeEarned(bc, ad, tr, total, now, true);
-  let finalReward = 0;
-  let ours = false;
+  const campaignTotal = Math.max(0, Number(ad.deliveredBase || 0)) + bcViews;
+  const target = targetViewsOf(tr);
+  const finalReward = await settleBroadcastPayoutOnly(bc, ad, tr, bcViews, msgViews, currentReactions, currentReactionsMap, now, alreadyDeleted);
 
-  if (reward > 0) {
-    const adLockRef = rtdb.ref(`ad_reward_locks/${ad.id}`);
-    const adLockTr = await adLockRef.transaction((cur) => (cur ? undefined : { orderId: bc.id, publisherId: pubId, amount: reward, timestamp: now }));
+  const pubAt = Number(ad.firstPublishedAt || ad.publishedAt || bc.timestamp || now);
+  const expAt = tr.hasDaysLimit && tr.days > 0 ? pubAt + tr.days * DAY_MS : null;
 
-    if (adLockTr.committed) {
-      const markerRef = rtdb.ref(`publishers/${pubId}/credited_broadcasts/${bc.id}`);
-      const tr1 = await markerRef.transaction((cur) => (cur ? undefined : { credited: true, amount: reward, timestamp: now, by: 'cloud-worker' }));
-      const marker = tr1.snapshot.val() || {};
-      if (tr1.committed) {
-        try {
-          await creditPublisherWallet(pubId, reward);
-          ours = true;
-          finalReward = reward;
-        } catch (e) {
-          await markerRef.remove().catch(() => {});
-          await adLockRef.remove().catch(() => {});
-          throw e;
-        }
-      } else {
-        finalReward = Number(marker.amount) || 0;
-        ours = marker.by === 'cloud-worker';
-      }
-    } else {
-      const existingLock = adLockTr.snapshot.val() || {};
-      if (existingLock.orderId === bc.id) {
-        finalReward = Number(existingLock.amount) || 0;
-      } else {
-        log('WARN', `Duplicate ad reward blocked for order=${bc.id} ad=${ad.id}`);
-        finalReward = 0;
-      }
+  let refundUsd = 0;
+  if (forcePartialRefund && target > 0 && campaignTotal < target && !ad.isFreeReferralAd) {
+    const adAmount = r2(ad.amount);
+    if (adAmount > 0) {
+      const undeliveredRatio = Math.max(0, (target - campaignTotal) / target);
+      const calcRefund = r2(adAmount * undeliveredRatio);
+      if (calcRefund >= 0.05) refundUsd = calcRefund;
     }
   }
 
-  const pubAt = Number(ad.publishedAt) || Number(bc.timestamp) || now;
-  const expAt = tr.hasDaysLimit && tr.days > 0 ? pubAt + tr.days * DAY_MS : null;
-
-  const b = fs.batch();
-  b.update(fs.collection('broadcast_orders').doc(bc.id), {
-    status: 'Completed',
-    rewardCredited: true,
-    creditedAt: now,
-    completedAt: now,
-    deliveredViews: total,
-    todayViews: msgViews,
-    reactionCount: currentReactions,
-    reactionsMap: currentReactionsMap,
-    estReward: finalReward,
-    lastTrackedAt: now,
-  });
-  b.update(fs.collection('ads').doc(ad.id), {
+  await fs.collection('ads').doc(ad.id).update({
     status: 'COMPLETED',
-    deliveredCount: total,
+    deliveredCount: campaignTotal,
     todayViews: msgViews,
     currentCycleDay: Number(bc.currentCycleDay) || 1,
     publishedAt: pubAt,
     ...(expAt ? { expiresAt: expAt } : {}),
+    ...(refundUsd > 0 ? { refundedAmount: refundUsd } : {}),
     completedAt: now,
     lastTrackedAt: now,
   });
-  if (bc.channelId) {
-    const chRef = fs.collection('channels').doc(bc.channelId);
-    if ((await chRef.get()).exists) {
-      b.update(chRef, {
-        viewsCount: FV.increment(total),
-        ...(ours ? { totalEarnings: FV.increment(finalReward) } : {}),
-      });
+
+  if (refundUsd > 0) {
+    const refLock = rtdb.ref(`ad_partial_refunds/${ad.id}`);
+    const refTr = await refLock.transaction((cur) => (cur ? undefined : { amount: refundUsd, delivered: campaignTotal, target, timestamp: now }));
+    if (refTr.committed) {
+      try {
+        await creditAdvertiserWallet(ad.userId, refundUsd);
+        const trxCode = await genCode('TRX');
+        await fs.collection('transactions').doc(`partial_refund_${ad.id}`).set({
+          userId: ad.userId,
+          advertiserId: ad.advertiserId || '',
+          userName: ad.userName || '',
+          type: 'Ad Partial Refund',
+          gateway: 'Wallet Credit',
+          amount: refundUsd,
+          trxCode,
+          orderCode: ad.adCode || '',
+          referenceHash: ad.adCode || '',
+          status: 'Completed',
+          date: dateStr(now),
+          timestamp: now,
+        });
+      } catch (e) {
+        log('ERROR', `Partial refund failed for ${ad.id}:`, e);
+        refundUsd = 0;
+      }
+    } else {
+      refundUsd = 0;
     }
   }
-  await b.commit();
-  log('INFO', `Completed order ${bc.id} (${bc.adCode}) views=${total} reactions=${currentReactions} reward=${finalReward}`);
 
-  try {
-    const chSnap = bc.channelId ? await fs.collection('channels').doc(bc.channelId).get() : null;
-    const chData = chSnap && chSnap.exists ? chSnap.data() : null;
-    if (alreadyDeleted) {
-      await fs.collection('broadcast_orders').doc(bc.id).update({ postDeleted: true, deletedAt: now });
-    } else if (chData && chData.autoDelete === true && !bc.postDeleted) {
-      const d = await tgDelete(bc.chatId, bc.telegramMessageId);
-      if (d.ok) await fs.collection('broadcast_orders').doc(bc.id).update({ postDeleted: true, deletedAt: Date.now() });
-      else log('WARN', `Auto-delete failed for ${bc.id}:`, d.error);
-    }
-  } catch (e) { log('WARN', `Auto-delete step failed for ${bc.id}:`, e); }
+  log('INFO', `Completed order ${bc.id} (${bc.adCode}) bcViews=${bcViews} total=${campaignTotal} reward=${finalReward} partialRefund=${refundUsd}`);
 
-  await notify(
-    ad.userId,
-    'Campaign Completed',
-    `Your campaign "${ad.title || ad.adCode}" finished successfully with ${total.toLocaleString('en-US')} verified views.`,
-    ad.id
-  );
+  if (refundUsd > 0) {
+    await notify(
+      ad.userId,
+      'Campaign Completed - Partial Refund',
+      `Your campaign "${ad.title || ad.adCode}" delivered ${campaignTotal.toLocaleString('en-US')} of ${target.toLocaleString('en-US')} views. $${refundUsd.toFixed(2)} for undelivered views has been refunded to your wallet.`,
+      ad.id
+    );
+  } else {
+    await notify(
+      ad.userId,
+      'Campaign Completed',
+      `Your campaign "${ad.title || ad.adCode}" finished successfully with ${campaignTotal.toLocaleString('en-US')} verified views.`,
+      ad.id
+    );
+  }
+
   await notify(
     pubId,
     'Reward Credited',
-    `৳${finalReward.toFixed(2)} has been credited to your balance for completing "${bc.title || bc.adCode}".`,
+    `৳${finalReward.toFixed(2)} has been credited to your balance for "${bc.title || bc.adCode}" (${bcViews.toLocaleString('en-US')} views).`,
     bc.adId
   );
-  await logActivity('Campaign Completed', `${bc.title || bc.adCode} delivered ${total.toLocaleString('en-US')} views`, 'check_circle', '#10b981');
+  await logActivity('Campaign Completed', `${bc.title || bc.adCode} delivered ${campaignTotal.toLocaleString('en-US')} views`, 'check_circle', '#10b981');
+  return { partialRefunded: refundUsd > 0 };
 }
 
-async function repostCycle(bc, ad, ch, tr, msgViews, now, total) {
+async function repostCycle(bc, ad, ch, tr, msgViews, now, bcViews, isGraceRepost = false) {
   if (!ad) { log('WARN', `Cannot repost order ${bc.id}: ad ${bc.adId} missing`); return false; }
   const bcRef = fs.collection('broadcast_orders').doc(bc.id);
   const newOffset = (Number(bc.cycleViewsOffset) || 0) + msgViews;
-  const nextDay = (Number(bc.currentCycleDay) || 1) + 1;
+  const nextDay = isGraceRepost ? Number(bc.currentCycleDay || tr.days) : (Number(bc.currentCycleDay) || 1) + 1;
+  const nextRepostTs = isGraceRepost ? (now + CFG.DAILY_VIEWS_GRACE_MS) : (now + DAY_MS);
 
   let newMsgId;
   try {
@@ -1091,7 +1197,7 @@ async function repostCycle(bc, ad, ch, tr, msgViews, now, total) {
     if (botLostError(e)) {
       const reason = 'The bot could not repost the multi-day campaign because administrator rights were revoked.';
       await markBotLost(String(bc.chatId), bc.channelId, ch, bc.publisherId, bc.channelName, reason);
-      await failBroadcast(bc, ad, total, now, reason);
+      await failBroadcast(bc, ad, bcViews, now, reason);
       return false;
     }
     throw e;
@@ -1104,7 +1210,8 @@ async function repostCycle(bc, ad, ch, tr, msgViews, now, total) {
       cycleViewsOffset: newOffset,
       todayViews: 0,
       lastRepostAt: now,
-      nextRepostAt: now + DAY_MS,
+      nextRepostAt: nextRepostTs,
+      ...(isGraceRepost ? { graceStartedAt: now, graceUntil: nextRepostTs } : {}),
       lastTrackedAt: now,
     });
   } catch (e) {
@@ -1116,17 +1223,19 @@ async function repostCycle(bc, ad, ch, tr, msgViews, now, total) {
   await fs.collection('ads').doc(ad.id).update({
     telegramMessageId: newMsgId,
     currentCycleDay: nextDay,
-    nextRepostAt: now + DAY_MS,
+    nextRepostAt: nextRepostTs,
     todayViews: 0,
     lastTrackedAt: now,
   }).catch(() => {});
   await notify(
     bc.publisherId,
-    'Ad Reposted',
-    `Day ${nextDay} of ${tr.days} for "${bc.title || bc.adCode}" has been reposted automatically.`,
+    isGraceRepost ? 'Grace Period Activated' : 'Ad Reposted',
+    isGraceRepost
+      ? `Extra 24h grace repost sent for "${bc.title || bc.adCode}" to complete remaining views.`
+      : `Day ${nextDay} of ${tr.days} for "${bc.title || bc.adCode}" has been reposted automatically.`,
     bc.adId
   );
-  log('INFO', `Reposted order ${bc.id} day ${nextDay}/${tr.days}`);
+  log('INFO', `${isGraceRepost ? 'Grace reposted' : 'Reposted'} order ${bc.id} day ${nextDay}/${tr.days}`);
   return true;
 }
 
@@ -1172,7 +1281,9 @@ async function processBroadcast(doc, ctx, stats) {
   const prevMsgViews = Math.max(0, (Number(bc.deliveredViews) || 0) - offset);
   let msgViews = prevMsgViews;
   if (probe.exists !== false && typeof probe.views === 'number') msgViews = Math.max(prevMsgViews, probe.views);
-  const total = offset + msgViews;
+  const bcViews = offset + msgViews;
+  const deliveredBase = Math.max(0, Number(ad.deliveredBase) || 0);
+  const campaignTotal = deliveredBase + bcViews;
 
   const prevReactions = Number(bc.reactionCount) || 0;
   let currentReactions = prevReactions;
@@ -1182,16 +1293,21 @@ async function processBroadcast(doc, ctx, stats) {
     currentReactionsMap = (probe.reactionsMap && typeof probe.reactionsMap === 'object') ? probe.reactionsMap : {};
   }
 
+  const targetViews = targetViewsOf(tr);
+  const targetHit = targetViews > 0 && campaignTotal >= targetViews;
+  const curDay = Number(bc.currentCycleDay) || 1;
+  const nextRep = tr.hasDaysLimit ? nextRepostOf(bc, tr) : 0;
+
   if (probe.exists === false) {
-    if (isComplete(bc, tr, total, now)) {
-      await completeBroadcast(bc, ad, tr, total, msgViews, currentReactions, currentReactionsMap, now, true);
+    if ((tr.mode === 'days_only' && curDay >= tr.days && now >= nextRep) || (tr.mode !== 'days_only' && targetHit)) {
+      await completeBroadcast(bc, ad, tr, bcViews, msgViews, currentReactions, currentReactionsMap, now, true, false);
       stats.completed++;
       return;
     }
     const failed = await failBroadcast(
       bc,
       ad,
-      total,
+      bcViews,
       now,
       'The sponsored post was deleted early by the publisher before campaign completion.'
     );
@@ -1199,73 +1315,175 @@ async function processBroadcast(doc, ctx, stats) {
     return;
   }
 
-  const earned = computeAuthoritativeEarned(bc, ad, tr, total, now, false);
-  const targetViews = targetViewsOf(tr);
-  const pubAt = Number(ad.publishedAt) || Number(bc.timestamp) || now;
+  const prevGrowthViews = Number(bc.lastGrowthViews !== undefined ? bc.lastGrowthViews : bc.deliveredViews || 0);
+  let lastGrowthViews = prevGrowthViews;
+  let lastGrowthAt = Number(bc.lastGrowthAt || bc.timestamp || now);
+  if (bcViews > prevGrowthViews) {
+    lastGrowthViews = bcViews;
+    lastGrowthAt = now;
+  }
+
+  const earned = computeSliceReward(bc, ad, tr, bcViews, now, false);
+  const pubAt = Number(ad.firstPublishedAt || ad.publishedAt || bc.timestamp || now);
   const expAt = tr.hasDaysLimit && tr.days > 0 ? pubAt + tr.days * DAY_MS : null;
-  const curDay = Number(bc.currentCycleDay) || 1;
-  const nextRep = tr.hasDaysLimit ? nextRepostOf(bc, tr) : null;
 
   const bcDirty =
-    (Number(bc.deliveredViews) || 0) !== total ||
+    (Number(bc.deliveredViews) || 0) !== bcViews ||
     (Number(bc.todayViews) || 0) !== msgViews ||
     (Number(bc.reactionCount) || 0) !== currentReactions ||
     !mapsEqual(bc.reactionsMap, currentReactionsMap) ||
     r2(bc.estReward) !== earned ||
-    Number(bc.targetViews || 0) !== targetViews;
+    Number(bc.targetViews || 0) !== targetViews ||
+    Number(bc.lastGrowthViews || 0) !== lastGrowthViews;
 
   const adDirty =
-    (Number(ad.deliveredCount) || 0) !== total ||
+    (Number(ad.deliveredCount) || 0) !== campaignTotal ||
     (Number(ad.todayViews) || 0) !== msgViews ||
     Number(ad.currentCycleDay || 0) !== curDay ||
     !ad.publishedAt ||
+    !ad.firstPublishedAt ||
     (expAt && Number(ad.expiresAt || 0) !== expAt) ||
     (now - Number(ad.lastTrackedAt || 0)) >= 60000;
 
   if (bcDirty || adDirty) {
     const b = fs.batch();
     b.update(fs.collection('broadcast_orders').doc(bc.id), {
-      deliveredViews: total,
+      deliveredViews: bcViews,
       todayViews: msgViews,
       reactionCount: currentReactions,
       reactionsMap: currentReactionsMap,
       estReward: earned,
       targetViews,
       tracking: tr,
+      lastGrowthViews,
+      lastGrowthAt,
       lastTrackedAt: now,
     });
     if (adDirty) {
       b.update(fs.collection('ads').doc(ad.id), {
-        deliveredCount: total,
+        deliveredCount: campaignTotal,
         todayViews: msgViews,
         currentCycleDay: curDay,
-        publishedAt: pubAt,
+        publishedAt: Number(ad.publishedAt || bc.timestamp || now),
+        firstPublishedAt: pubAt,
         ...(expAt ? { expiresAt: expAt } : {}),
         ...(nextRep ? { nextRepostAt: nextRep } : {}),
         lastTrackedAt: now,
       });
     }
     await b.commit();
-    bc.deliveredViews = total;
+    bc.deliveredViews = bcViews;
     bc.todayViews = msgViews;
     bc.reactionCount = currentReactions;
     bc.reactionsMap = currentReactionsMap;
     bc.estReward = earned;
-    ad.deliveredCount = total;
+    bc.lastGrowthViews = lastGrowthViews;
+    bc.lastGrowthAt = lastGrowthAt;
+    ad.deliveredCount = campaignTotal;
     ad.todayViews = msgViews;
     if (bcDirty) stats.updated++;
   }
 
-  if (isComplete(bc, tr, total, now)) {
-    await completeBroadcast(bc, ad, tr, total, msgViews, currentReactions, currentReactionsMap, now, false);
+  if (tr.mode === 'days_only') {
+    if (curDay >= tr.days && now >= nextRep) {
+      await completeBroadcast(bc, ad, tr, bcViews, msgViews, currentReactions, currentReactionsMap, now, false, false);
+      stats.completed++;
+      return;
+    }
+    if (curDay < tr.days && now >= nextRep) {
+      const okRepost = await repostCycle(bc, ad, ch, tr, msgViews, now, bcViews, false);
+      if (okRepost) stats.reposted++;
+      else stats.failed++;
+    }
+    return;
+  }
+
+  if (tr.mode === 'views_only') {
+    if (targetHit) {
+      await completeBroadcast(bc, ad, tr, bcViews, msgViews, currentReactions, currentReactionsMap, now, false, false);
+      stats.completed++;
+      return;
+    }
+
+    const globalElapsed = now - pubAt;
+    const bcAge = now - (Number(bc.timestamp) || now);
+    const stagnantMs = now - lastGrowthAt;
+    const remainingViews = Math.max(0, targetViews - campaignTotal);
+
+    if (globalElapsed >= CFG.VIEWS_ONLY_GLOBAL_MAX_MS) {
+      const res = await completeBroadcast(bc, ad, tr, bcViews, msgViews, currentReactions, currentReactionsMap, now, false, true);
+      stats.completed++;
+      if (res && res.partialRefunded) stats.partialRefunds++;
+      return;
+    }
+
+    const hitHoldCap = bcAge >= CFG.VIEWS_ONLY_CHANNEL_HOLD_MS;
+    const hitStagnant = bcAge >= 24 * 3600000 && stagnantMs >= CFG.VIEWS_ONLY_STAGNANT_MS;
+    const rollCount = Number(ad.rolloverCount || 0);
+    if ((hitHoldCap || hitStagnant) && rollCount < CFG.MAX_ROLLOVERS && remainingViews >= Math.max(50, Math.floor(targetViews * 0.08))) {
+      await rolloverBroadcastToQueue(
+        bc,
+        ad,
+        tr,
+        bcViews,
+        msgViews,
+        currentReactions,
+        currentReactionsMap,
+        now,
+        hitStagnant ? 'channel view growth stalled' : 'channel hold duration reached'
+      );
+      stats.rollovers++;
+      return;
+    }
+    return;
+  }
+
+  if (targetHit) {
+    await completeBroadcast(bc, ad, tr, bcViews, msgViews, currentReactions, currentReactionsMap, now, false, false);
     stats.completed++;
     return;
   }
 
-  if (tr.hasDaysLimit && curDay < tr.days && now >= nextRep) {
-    const okRepost = await repostCycle(bc, ad, ch, tr, msgViews, now, total);
+  if (curDay < tr.days && now >= nextRep) {
+    const dailyGoal = tr.dailyViews > 0 ? tr.dailyViews : Math.ceil(targetViews / Math.max(1, tr.days));
+    const rollCount = Number(ad.rolloverCount || 0);
+    if (curDay === 1 && tr.days > 1 && msgViews < Math.max(20, Math.floor(dailyGoal * 0.12)) && rollCount < CFG.MAX_ROLLOVERS) {
+      await rolloverBroadcastToQueue(
+        bc,
+        ad,
+        tr,
+        bcViews,
+        msgViews,
+        currentReactions,
+        currentReactionsMap,
+        now,
+        'low Day 1 channel reach'
+      );
+      stats.rollovers++;
+      return;
+    }
+
+    const okRepost = await repostCycle(bc, ad, ch, tr, msgViews, now, bcViews, false);
     if (okRepost) stats.reposted++;
     else stats.failed++;
+    return;
+  }
+
+  if (curDay >= tr.days && now >= nextRep) {
+    if (!bc.graceStartedAt) {
+      if (msgViews > 0 || (now - lastGrowthAt) < DAY_MS) {
+        const okGrace = await repostCycle(bc, ad, ch, tr, msgViews, now, bcViews, true);
+        if (okGrace) stats.reposted++;
+        else stats.failed++;
+        return;
+      }
+    }
+    const graceEnd = Number(bc.graceUntil || nextRep);
+    if (now >= graceEnd) {
+      const res = await completeBroadcast(bc, ad, tr, bcViews, msgViews, currentReactions, currentReactionsMap, now, false, true);
+      stats.completed++;
+      if (res && res.partialRefunded) stats.partialRefunds++;
+    }
   }
 }
 
@@ -1293,6 +1511,8 @@ async function runTracker() {
     checked: 0,
     updated: 0,
     completed: 0,
+    rollovers: 0,
+    partialRefunds: 0,
     failed: 0,
     botLostDetected: 0,
     securityBlocked: 0,
@@ -1469,7 +1689,7 @@ function isPreviewCrawlerRequest(req) {
   if (req.method !== 'GET') return true;
   const ua = String(req.headers['user-agent'] || '');
   if (!ua) return true;
-  return /TelegramBot|Twitterbot|facebookexternalhit|Facebot|WhatsApp|Slackbot|Discordbot|LinkedInBot|Googlebot|bingbot|YandexBot|Applebot|Preview|Crawler|Spider|curl|wget|python-requests|HeadlessChrome/i.test(ua);
+  return /TelegramBot|Twitterbot|facebookexternalhit|Facebot|WhatsApp|Slackbot|Discordbot|LinkedInBot|Googlebot|bingbot|YandexBot|Applebot|Crawler|Spider|curl|wget|python-requests|HeadlessChrome/i.test(ua);
 }
 
 async function resolveAdDocByIdentifier(identifier) {
@@ -1484,10 +1704,13 @@ async function resolveAdDocByIdentifier(identifier) {
 
 async function recordTotalAdClick(adIdentifier) {
   const adSnap = await resolveAdDocByIdentifier(adIdentifier);
-  if (!adSnap || !adSnap.exists) return;
+  if (!adSnap || !adSnap.exists) {
+    log('WARN', `Click ignored: ad not found (${adIdentifier})`);
+    return false;
+  }
   const adData = adSnap.data() || {};
   const st = String(adData.status || '').toUpperCase();
-  if (!['LIVE', 'ACTIVE', 'PROCESSING'].includes(st)) return;
+  if (!['LIVE', 'ACTIVE', 'PROCESSING', 'BROADCASTING'].includes(st)) return false;
 
   const now = Date.now();
   const incPayload = {
@@ -1495,20 +1718,26 @@ async function recordTotalAdClick(adIdentifier) {
     lastClickAt: now,
   };
 
-  await adSnap.ref.update(incPayload);
+  const b = fs.batch();
+  b.update(adSnap.ref, incPayload);
 
   try {
     const bcSnap = await fs.collection('broadcast_orders')
       .where('adId', '==', adSnap.id)
-      .where('status', '==', 'Broadcasting')
-      .limit(5)
       .get();
-    if (!bcSnap.empty) {
-      const b = fs.batch();
-      bcSnap.forEach((d) => b.update(d.ref, incPayload));
-      await b.commit();
-    }
-  } catch (_) {}
+    bcSnap.forEach((d) => {
+      const dSt = String((d.data() && d.data().status) || '').toUpperCase();
+      if (dSt === 'BROADCASTING') {
+        b.update(d.ref, incPayload);
+      }
+    });
+  } catch (e) {
+    log('WARN', `Broadcast query failed during click for ${adSnap.id}:`, e);
+  }
+
+  await b.commit();
+  log('INFO', `Click recorded for ad=${adSnap.id} (${adData.adCode || 'N/A'})`);
+  return true;
 }
 
 const app = express();
@@ -1564,7 +1793,7 @@ app.get('/go/:adId', async (req, res) => {
   if (adId && !isPreviewCrawlerRequest(req)) {
     await Promise.race([
       recordTotalAdClick(adId).catch((e) => log('WARN', `Click record failed for ${adId}:`, e)),
-      sleep(800),
+      sleep(2500),
     ]);
   }
 
@@ -1574,7 +1803,7 @@ app.get('/go/:adId', async (req, res) => {
 app.get(['/', '/health'], (req, res) => {
   res.status(200).json({
     ok: true,
-    mode: 'HIGH_ENGINE_TRACKER',
+    mode: 'HIGH_ENGINE_TRACKER_V3',
     uptimeSeconds: Math.round(process.uptime()),
     activeBroadcasts: state.activeBroadcasts,
     onlinePublishers: state.onlinePublishers,
@@ -1671,7 +1900,7 @@ app.get('/check-api', async (req, res) => {
     message: allOk
       ? 'All systems are live and operating normally.'
       : `Detected ${problems.length} issue(s) requiring attention.`,
-    mode: 'HIGH_ENGINE_TRACKER',
+    mode: 'HIGH_ENGINE_TRACKER_V3',
     autoPublishEnabled: false,
     serverTimeUtc: new Date(now).toISOString(),
     serverTimeDhaka: dhakaTimeStr(now),
@@ -1739,7 +1968,7 @@ const server = app.listen(CFG.PORT, '0.0.0.0', () => log('INFO', `HTTP server li
   W.chanCheck.timer = setInterval(runOnlineChannelMonitor, CFG.CHANNEL_CHECK_INTERVAL_MS);
   setTimeout(runTracker, 10000);
   setTimeout(runOnlineChannelMonitor, 18000);
-  log('INFO', 'High-engine tracker (60s) and online channel monitor (120s) scheduled');
+  log('INFO', 'High-engine v3 tracker (60s) and online channel monitor (120s) scheduled');
 })();
 
 async function shutdown(sig) {
